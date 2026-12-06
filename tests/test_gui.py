@@ -1,8 +1,10 @@
+import json
 import os
 import tempfile
 import threading
 import unittest
 from support import GermanTestCase
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,10 +16,12 @@ from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QMessageBox
 
 from pimpmykernel.build import BuildResult, create_workspace
 from pimpmykernel.i18n import language
-from pimpmykernel.gui import (PAGE_INSTALLED, PAGE_SYSTEM, CancelCleanupDialog,
-                              ConfigReviewDialog, InstallDialog, MainWindow, RemoveKernelsDialog, Worker)
+from pimpmykernel.gui import (PAGE_HISTORY, PAGE_INSTALLED, PAGE_SYSTEM, CancelCleanupDialog,
+                              ConfigReviewDialog, HistoryPreviewDialog, InstallDialog, MainWindow,
+                              RemoveKernelsDialog, Worker)
 from pimpmykernel.kernel_packages import InstalledKernel, RemovalPlan
 from pimpmykernel.models import Cancelled, KernelError, Release, SystemInfo
+from pimpmykernel.storage import GIB
 from test_models_network import release
 
 
@@ -268,6 +272,21 @@ class GuiTests(GermanTestCase):
         self.assertFalse(dialog.install.isEnabled())
         dialog.deleteLater()
 
+    def test_installation_reports_missing_debug_symbols_as_notice(self):
+        self.window.result = BuildResult("7.2.9-pmk", self.root, (self.root / "image.deb",), self.root / "log",
+                                         None, "Test")
+        warning = "Nur die Debugsymbole konnten nicht installiert werden."
+        for returned, footer in [("", "Neustart bei Gelegenheit"), (warning, "Debugsymbole fehlen")]:
+            with self.subTest(warning=returned), \
+                    patch.object(InstallDialog, "exec", return_value=QDialog.DialogCode.Accepted), \
+                    patch("pimpmykernel.gui.install_packages", return_value=returned) as install:
+                self.window.start_install()
+                self.wait_for_worker()
+            install.assert_called_once()
+            self.assertEqual(self.window.stage_title.text(), "Installation abgeschlossen")
+            self.assertEqual(warning in self.window.stage_detail.text(), bool(returned))
+            self.assertIn(footer, self.window.footer_status.text())
+
     def test_release_failure_has_retry_and_no_build(self):
         self.window.worker_kind = "releases"
         self.window.on_failure("network unavailable", False)
@@ -289,6 +308,115 @@ class GuiTests(GermanTestCase):
         self.window.system = SystemInfo("7.3-rc6-pmk", "Ubuntu test", 16, 32, "x86_64", True, "off")
         self.window.on_releases([release("7.3")])
         self.assertIn("neueres stabiles Release", self.window.hero_status.text())
+
+    def test_lts_preference_survives_restart_and_reports_an_unsupported_series(self):
+        stable, lts, older = release(), release("6.18.55", "longterm"), release("6.18.54", "longterm")
+        self.window.on_releases([stable, older, lts])
+        self.window.series_preference.setCurrentIndex(self.window.series_preference.findData("6.18"))
+        self.assertEqual(self.window.selected_release(), lts)
+        self.assertIn("einer anderen Reihe", self.window.hero_status.text())
+        self.assertEqual(self.settings.value("preferred_series"), "6.18")
+
+        reopened = MainWindow(auto_refresh=False)
+        try:
+            reopened.system = replace(SYSTEM, kernel="6.18.54-pmk")
+            reopened.on_releases([stable, older, lts])
+            self.assertEqual(reopened.selected_release(), lts)
+            self.assertIn("neueres Patch-Release", reopened.hero_status.text())
+            retired = replace(lts, eol=True)
+            reopened.on_releases([stable, retired])
+            self.assertEqual(reopened.selected_release(), stable)
+            self.assertEqual(reopened.series_preference.currentData(), "6.18")
+            self.assertIn("kein signiertes LTS-Release", reopened.hero_detail.text())
+        finally:
+            reopened.close()
+            reopened.deleteLater()
+
+    def test_storage_checks_each_location_and_tracks_debug_setting(self):
+        self.window.resize(self.window.minimumSize())
+        self.window.on_releases([release()])
+        target = self.root / "external"
+        self.window.output_edit.setText(str(target))
+
+        def read_space(path):
+            return (GIB // 4, 2) if path == target else (20 * GIB, 1)
+
+        with patch("pimpmykernel.gui.read_space", side_effect=read_space):
+            self.window.navigate(1)
+            self.window.space_timer.stop()
+            self.window.refresh_storage()
+            for _ in range(100):
+                if self.window.space_request is None:
+                    break
+                QTest.qWait(10)
+            self.assertTrue(self.window.output_edit.isVisible())
+            self.assertTrue(self.window.build_button.isVisible())
+            self.assertFalse(self.window.debug_box.isVisible())
+            self.assertIn("20,0 GiB frei", self.window.workspace_space.text())
+            self.assertIn("256 MiB frei", self.window.export_space.text())
+            self.assertIn("weniger als 1 GiB", self.window.space_notice.text())
+            self.window.advanced_button.click()
+            self.assertTrue(self.window.debug_box.isVisible())
+            self.window.debug_box.setChecked(False)
+            self.window.space_timer.stop()
+            self.window.refresh_storage()
+            for _ in range(100):
+                if self.window.space_request is None:
+                    break
+                QTest.qWait(10)
+            self.assertIn("25 GiB", self.window.space_minimum.text())
+            self.assertIn("Arbeitsbereich ist zu wenig Platz", self.window.space_notice.text())
+            self.assertTrue(self.window.config_combo.isVisible())
+            self.assertTrue(self.window.output_edit.isVisible())
+
+    def test_history_import_persists_and_opens_local_preview(self):
+        folder = self.root / "archive"
+        export = folder / "linux-6.18.55-pmk-old"
+        export.mkdir(parents=True)
+        (export / "manifest.json").write_text(json.dumps({
+            "schema": 1, "version": "6.18.55-pmk", "created": "2026-03-04T05:06:07+00:00",
+        }))
+        (export / "build.log").write_text("Kernel-Build abgeschlossen.\n")
+        (export / "config-changes.diff").write_text("+CONFIG_TEST=y\n")
+
+        with patch("pimpmykernel.gui.state_home", return_value=self.root / "state"):
+            self.window.navigate(PAGE_HISTORY)
+            with patch("pimpmykernel.gui.QFileDialog.getExistingDirectory", return_value=str(folder)):
+                self.window.add_history_folder()
+            for _ in range(100):
+                if not self.window.history_loading:
+                    break
+                QTest.qWait(10)
+            self.assertEqual(self.window.history_list.count(), 1)
+            self.assertEqual(self.window.selected_history_entry().directory, export)
+
+            reopened = MainWindow(auto_refresh=False)
+            try:
+                reopened.navigate(PAGE_HISTORY)
+                for _ in range(100):
+                    if not reopened.history_loading:
+                        break
+                    QTest.qWait(10)
+                self.assertEqual(reopened.selected_history_entry().directory, export)
+                with patch("pimpmykernel.gui.QDesktopServices.openUrl", return_value=True) as open_url:
+                    reopened.open_history_folder()
+                    self.assertEqual(open_url.call_args.args[0].toLocalFile(), str(export))
+                def check_preview(dialog):
+                    for _ in range(100):
+                        if dialog.preview.toPlainText():
+                            break
+                        QTest.qWait(10)
+                    self.assertEqual(dialog.windowTitle(), "Konfigurationsänderungen")
+                    self.assertEqual(dialog.preview.toPlainText(), "+CONFIG_TEST=y\n")
+
+                with patch.object(HistoryPreviewDialog, "exec", check_preview):
+                    reopened.preview_history_diff()
+                with patch.object(reopened, "show_history_preview") as show:
+                    reopened.preview_history_log()
+                    show.assert_called_once_with("Build-Protokoll", (export / "build.log",), tail=True)
+            finally:
+                reopened.close()
+                reopened.deleteLater()
 
     def test_download_percentage_reaches_100_only_after_completion_and_stays_visible(self):
         self.window.navigate(2)

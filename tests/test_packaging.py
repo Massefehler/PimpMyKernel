@@ -2,6 +2,7 @@
 
 import os
 import py_compile
+import re
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PYTHON = "/usr/bin/python3"
 PRIVATE_LIBRARY = "/usr/lib/pimpmykernel"
+
+
+class ReadmeTests(unittest.TestCase):
+    """Both READMEs stay separate per language, but must not drift apart."""
+
+    def test_english_and_german_readme_share_structure_commands_and_version(self):
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+        documents = {name: (ROOT / name).read_text() for name in ("README.md", "README.de.md")}
+        english, german = documents.values()
+        self.assertIn("[Deutsch](README.de.md)", english)
+        self.assertIn("[English](README.md)", german)
+        sections = {name: re.findall(r"^## ", text, re.MULTILINE) for name, text in documents.items()}
+        self.assertEqual(len(sections["README.md"]), len(sections["README.de.md"]))
+        self.assertEqual(re.findall(r"```[a-z]*\n(.*?)```", english, re.DOTALL),
+                         re.findall(r"```[a-z]*\n(.*?)```", german, re.DOTALL))
+        for name, text in documents.items():
+            packages = re.findall(r"pimpmykernel_([0-9.]+)_all\.deb", text)
+            with self.subTest(readme=name):
+                self.assertTrue(packages)
+                self.assertEqual(set(packages), {version})
 
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("dpkg-deb", "py3clean", "py3compile")),

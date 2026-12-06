@@ -11,37 +11,55 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import QDate, QLocale, QSettings, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QCloseEvent, QDesktopServices, QIcon
+from PyQt6.QtCore import (QDate, QDateTime, QLocale, QObject, QSettings, QSize, Qt,
+                          QThread, QThreadPool, QTimer, QUrl, pyqtSignal)
+from PyQt6.QtGui import QCloseEvent, QDesktopServices, QIcon, QMoveEvent, QTextCursor
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
                             QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
                             QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                             QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit,
-                            QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+                            QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
                             QStackedWidget, QVBoxLayout, QWidget)
 
 from .i18n import language_preference, plural, tr
 from . import __version__
 from .build import BuildEngine, BuildResult, cleanup_workspace, install_packages
+from .glass import DEFAULT_TRANSPARENCY, MAX_TRANSPARENCY, Glass, GlassPane, GlassSurface
+from .history import HistoryEntry, load_history, read_preview
 from .kernel_packages import InstalledKernel, RemovalPlan, installed_kernels, plan_kernel_removal
 from .menuconfig import menuconfig_terminal
 from .models import (BUILD_PACKAGES, BuildOptions, Cancelled, KernelError, Release,
                      SystemInfo, boot_configs, cache_home, default_output, job_choices,
-                     missing_dependencies, upstream_version, version_key)
+                     missing_dependencies, state_home, upstream_version, version_key)
 from .network import Network
 from .runner import CommandRunner, privileged_command
-from .style import STYLE
+from .storage import EXPORT_OVERHEAD, GIB, read_space, workspace_minimum
+from .style import stylesheet
 
 
 ASSETS = Path(__file__).with_name("assets")
 PAGE_INSTALLED = 3
 PAGE_SYSTEM = 4
+PAGE_HISTORY = 5
 
 
 def format_number(value: float, decimals: int = 1) -> str:
     locale = QLocale()
     locale.setNumberOptions(locale.numberOptions() | locale.NumberOption.OmitGroupSeparator)
     return locale.toString(float(value), "f", decimals)
+
+
+def setting_number(settings: QSettings, key: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(settings.value(key, default))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, value))
+
+
+def kernel_series(version: str) -> str:
+    major, minor = version_key(version)[:2]
+    return f"{major}.{minor}"
 
 
 def label(text: str, name: str = "", wrap: bool = False) -> QLabel:
@@ -62,8 +80,7 @@ def button(text: str, callback: Callable | None = None, name: str = "") -> QPush
 
 
 def card(name: str = "card") -> tuple[QFrame, QVBoxLayout]:
-    frame = QFrame()
-    frame.setObjectName(name)
+    frame = GlassPane(name)
     layout = QVBoxLayout(frame)
     layout.setContentsMargins(22, 20, 22, 20)
     layout.setSpacing(12)
@@ -96,6 +113,69 @@ class Worker(QThread):
             self.succeeded.emit(self.task(self))
         except Exception as exc:
             self.failed.emit(str(exc), isinstance(exc, Cancelled))
+
+
+class FileQuery(QObject):
+    """Keep local or removable drive queries off the GUI thread."""
+
+    completed = pyqtSignal(object)
+
+    def __init__(self, task: Callable, success: Callable):
+        super().__init__()
+        self.task = task
+        self.completed.connect(success, Qt.ConnectionType.QueuedConnection)
+
+    def start(self):
+        QThreadPool.globalInstance().start(self.run)
+
+    def run(self):
+        try:
+            result = self.task()
+        except Exception as exc:
+            result = exc
+        self.completed.emit(result)
+
+
+class HistoryPreviewDialog(QDialog):
+    def __init__(self, title: str, paths: tuple[Path, ...], *, tail: bool, parent: QWidget):
+        super().__init__(parent)
+        self.tail = tail
+        self.setWindowTitle(title)
+        self.resize(820, 540)
+        layout = QVBoxLayout(self)
+        self.status = label(tr("Wird geladen …"), "muted", True)
+        self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.status)
+        self.preview = QPlainTextEdit()
+        self.preview.setAccessibleName(title)
+        self.preview.setReadOnly(True)
+        self.preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        layout.addWidget(self.preview, 1)
+        controls = QDialogButtonBox()
+        close_button = controls.addButton(tr("Schließen"), QDialogButtonBox.ButtonRole.RejectRole)
+        close_button.clicked.connect(self.reject)
+        layout.addWidget(controls)
+
+        def load():
+            for path in paths:
+                try:
+                    return path, *read_preview(path, tail=tail)
+                except OSError:
+                    continue
+            raise FileNotFoundError(paths[0])
+
+        FileQuery(load, self.show_preview).start()
+
+    def show_preview(self, result):
+        if isinstance(result, Exception):
+            self.status.setText(tr("Datei nicht verfügbar."))
+            return
+        path, contents, truncated = result
+        self.status.setText(str(path) + (tr("\nVorschau gekürzt. Die vollständige Datei liegt unter diesem Pfad.")
+                                         if truncated else ""))
+        self.preview.setPlainText(contents)
+        if self.tail:
+            self.preview.moveCursor(QTextCursor.MoveOperation.End)
 
 
 @dataclass
@@ -251,9 +331,14 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("PimpMyKernel")
         self.setWindowIcon(QIcon(str(ASSETS / "icon.png")))
-        self.resize(1280, 920)
-        self.setMinimumSize(1040, 740)
+        self.resize(1180, 800)
+        self.setMinimumSize(960, 660)
         self.settings = QSettings("PimpMyKernel", "PimpMyKernel")
+        self.default_export = default_output()
+        # Translucency must be decided before Qt creates the native window.
+        self.glass = Glass(self, enabled=self.settings.value("glass_effect", True, type=bool),
+                           transparency=setting_number(self.settings, "transparency", DEFAULT_TRANSPARENCY,
+                                                       0, MAX_TRANSPARENCY))
         self.system = SystemInfo.detect()
         self.releases: list[Release] = []
         self.current_releases: list[Release] = []
@@ -271,49 +356,64 @@ class MainWindow(QMainWindow):
         self.result: BuildResult | None = None
         self.started_at: float | None = None
         self.running = False
+        self.busy_focus = None
         self.close_pending = False
         self.offer_cleanup_on_cancel = False
         self.pending_cancel_cleanup: tuple[Path, Path] | None = None
         self.log_buffer: list[str] = []
-        self.setStyleSheet(STYLE.replace("__CHECK_ICON__", str(ASSETS / "check.svg"))
-                          .replace("__ARROW_ICON__", str(ASSETS / "chevron.svg")))
+        self.space_request: tuple[Path | None, bool] | None = None
+        self.space_timer = QTimer(self)
+        self.space_timer.setSingleShot(True)
+        self.space_timer.setInterval(200)
+        self.space_timer.timeout.connect(self.refresh_storage)
+        self.history_loading = False
+        self.history_refresh_pending = False
+        self.setObjectName("mainWindow")
+        self.apply_style()
         self._create_layout()
         self._load_settings()
         self.refresh_configs()
         self.refresh_system()
+        self.select_release()
         self.log_timer = QTimer(self)
         self.log_timer.timeout.connect(self.flush_logs)
         self.log_timer.start(100)
         self.elapsed_timer = QTimer(self)
         self.elapsed_timer.timeout.connect(self.update_elapsed)
         self.elapsed_timer.start(1000)
+        self.glass.changed.connect(self.update_appearance)
+        self.glass.start()
+        self.update_appearance()
         if auto_refresh:
             QTimer.singleShot(150, self.refresh_releases)
 
     def _create_layout(self):
-        central = QWidget()
+        central = GlassSurface()
         central.setObjectName("central")
         self.setCentralWidget(central)
         outer = QHBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setContentsMargins(10, 10, 0, 10)
         outer.setSpacing(0)
-        sidebar = QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(222)
+        sidebar = GlassPane("sidebar")
+        sidebar.setFixedWidth(220)
         nav = QVBoxLayout(sidebar)
-        nav.setContentsMargins(18, 28, 18, 22)
-        nav.setSpacing(9)
+        nav.setContentsMargins(16, 22, 16, 18)
+        nav.setSpacing(8)
         logo = QLabel()
         logo.setPixmap(QIcon(str(ASSETS / "icon.png")).pixmap(QSize(64, 64)))
         nav.addWidget(logo)
         nav.addWidget(label("PimpMyKernel", "brand"))
-        nav.addWidget(label(tr("Dein Kernel. Dein Tempo."), "small"))
-        nav.addSpacing(28)
+        nav.addSpacing(20)
         self.nav_group = QButtonGroup(self)
-        for index, text in enumerate((tr("01   Kernel auswählen"), tr("02   Build vorbereiten"), tr("03   Build && Pakete"),
-                                      tr("Installierte Kernel"), tr("Systemcheck"))):
+        for index, text in enumerate((tr("01   Kernel auswählen"), tr("02   Build vorbereiten"),
+                                      tr("03   Build && Pakete"), tr("Installierte Kernel"), tr("Systemcheck"),
+                                      tr("Build-Verlauf"))):
+            if index == PAGE_INSTALLED:
+                nav.addSpacing(12)
             item = button(text, name="nav")
             item.setCheckable(True)
+            # Mouse clicks must not leave a focus frame that looks like a second selection.
+            item.setFocusPolicy(Qt.FocusPolicy.TabFocus)
             self.nav_group.addButton(item, index)
             nav.addWidget(item)
         self.nav_group.button(0).setChecked(True)
@@ -323,13 +423,13 @@ class MainWindow(QMainWindow):
         nav.addWidget(label(self.system.kernel, "value", True))
         nav.addSpacing(10)
         nav.addWidget(label(tr("{cpus} CPU-Threads · {ram} GiB RAM", cpus=self.system.cpus,
-                               ram=format_number(self.system.ram_gib, 0)), "muted"))
+                               ram=format_number(self.system.ram_gib, 0)), "muted", True))
         nav.addWidget(label(tr('Version {__version__} · Linux Desktop', __version__=__version__), "small"))
         outer.addWidget(sidebar)
         body = QWidget()
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(32, 24, 32, 20)
-        body_layout.setSpacing(20)
+        body_layout.setContentsMargins(24, 14, 24, 8)
+        body_layout.setSpacing(14)
         header = QHBoxLayout()
         self.page_title = label(tr("Dein nächster Kernel"), "pageTitle")
         header.addWidget(self.page_title)
@@ -343,7 +443,11 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self._progress_page())
         self.stack.addWidget(self._installed_page())
         self.stack.addWidget(self._system_page())
+        self.stack.addWidget(self._history_page())
         body_layout.addWidget(self.stack, 1)
+        self.page_focus = (self.release_list, self.config_combo, self.log_view, self.kernel_list,
+                           self.glass_box, self.history_list)
+        self.release_list.setFocus(Qt.FocusReason.OtherFocusReason)
         footer = QHBoxLayout()
         self.footer_status = label(tr("Bereit · Quellen werden direkt von kernel.org geladen"), "small")
         footer.addWidget(self.footer_status, 1)
@@ -355,13 +459,21 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(18)
-        layout.addWidget(label(tr("Wähle ein offizielles Release. Wir kümmern uns um den Weg zu deinen .deb-Paketen."), "muted", True))
+        layout.setSpacing(12)
         hero, hero_layout = card("hero")
+        hero_layout.setContentsMargins(20, 14, 20, 14)
+        hero_layout.setSpacing(6)
         top = QHBoxLayout()
-        top.addWidget(label(tr("NEUESTES STABILES RELEASE"), "eyebrow"))
+        self.hero_heading = label(tr("NEUESTES STABILES RELEASE"), "eyebrow", True)
+        top.addWidget(self.hero_heading, 1)
         top.addStretch()
-        top.addWidget(label(tr("Empfohlen"), "badge"))
+        preference_label = label(tr("Bevorzugte Reihe"), "muted")
+        self.series_preference = QComboBox()
+        self.series_preference.setAccessibleName(preference_label.text())
+        preference_label.setBuddy(self.series_preference)
+        top.addWidget(preference_label)
+        top.addWidget(self.series_preference)
+        self.series_preference.currentIndexChanged.connect(self.save_series_preference)
         hero_layout.addLayout(top)
         self.hero_version = label(tr("Wird geprüft …"), "heroVersion")
         hero_layout.addWidget(self.hero_version)
@@ -371,6 +483,9 @@ class MainWindow(QMainWindow):
         self.hero_status.hide()
         hero_layout.addWidget(self.hero_status)
         layout.addWidget(hero)
+        releases, releases_layout = card()
+        releases_layout.setContentsMargins(18, 14, 18, 12)
+        releases_layout.setSpacing(10)
         release_header = QHBoxLayout()
         release_header.addWidget(label(tr("Verfügbare Kernel"), "heading"))
         release_header.addStretch()
@@ -379,7 +494,7 @@ class MainWindow(QMainWindow):
         release_header.addWidget(self.show_rc)
         self.refresh_button = button(tr("↻  Aktualisieren"), self.refresh_releases)
         release_header.addWidget(self.refresh_button)
-        layout.addLayout(release_header)
+        releases_layout.addLayout(release_header)
         filters = QHBoxLayout()
         self.series_filter = QComboBox()
         self.series_filter.addItem(tr("Alle Kernelreihen"), None)
@@ -396,20 +511,22 @@ class MainWindow(QMainWindow):
         self.archive_button = button(tr("Ältere Versionen laden"), self.load_archive_releases)
         self.archive_button.setToolTip(tr("Alle veröffentlichten Versionen ab Linux 4.x aus dem offiziellen Archiv laden."))
         filters.addWidget(self.archive_button)
-        layout.addLayout(filters)
+        releases_layout.addLayout(filters)
         self.release_list = QListWidget()
+        self.release_list.setObjectName("releaseList")
         self.release_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.release_list.setSpacing(2)
         self.release_list.itemSelectionChanged.connect(self.select_release)
         self.release_list.itemDoubleClicked.connect(lambda _: self.navigate(1) if self.selected_release() else None)
         self.release_list.setAccessibleName(tr("Verfügbare Kernel-Versionen"))
-        layout.addWidget(self.release_list, 1)
+        releases_layout.addWidget(self.release_list, 1)
         self.release_error = label("", "error", True)
         self.release_error.hide()
-        layout.addWidget(self.release_error)
-        self.release_hint = label(tr("Stable erhält aktuelle Fehlerkorrekturen. LTS bietet langfristige Pflege. "
-                                  "Über „Ältere Versionen laden“ findest du frühere Releases aller Reihen."), "small", True)
-        layout.addWidget(self.release_hint)
+        releases_layout.addWidget(self.release_error)
+        self.release_hint = label(tr("Stable erhält aktuelle Korrekturen. LTS bietet Langzeitpflege. "
+                                     "„Ältere Versionen laden“ öffnet das Archiv."), "small", True)
+        releases_layout.addWidget(self.release_hint)
+        layout.addWidget(releases, 1)
         actions = QHBoxLayout()
         self.selected_label = label(tr("Noch kein Kernel ausgewählt"), "muted")
         actions.addWidget(self.selected_label, 1)
@@ -423,34 +540,80 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(18)
-        self.options_summary = label(tr("Wähle zuerst einen Kernel im ersten Schritt."), "muted", True)
-        layout.addWidget(self.options_summary)
+        layout.setSpacing(12)
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(16)
-        configuration, config_layout = card()
-        config_layout.addWidget(label(tr("1   Deine bewährte Konfiguration"), "heading"))
-        config_layout.addWidget(label(tr("Die neueste Konfiguration aus /boot wird vorausgewählt. Neue Optionen "
-                                     "beantwortet make oldconfig mit den Kernel-Standardwerten."), "muted", True))
-        config_row = QHBoxLayout()
+        content_layout.setSpacing(12)
+
+        paths_card, paths_layout = card()
+        paths_layout.setContentsMargins(20, 16, 20, 16)
+        paths_layout.setSpacing(10)
+        self.options_summary = label(tr("Wähle zuerst einen Kernel im ersten Schritt."), "heading", True)
+        paths_layout.addWidget(self.options_summary)
+        paths_grid = QGridLayout()
+        paths_grid.setHorizontalSpacing(12)
+        paths_grid.setVerticalSpacing(8)
+        config_label = label(tr("Kernel-Konfiguration"), "muted")
         self.config_combo = QComboBox()
-        self.config_combo.setAccessibleName(tr("Kernel-Konfiguration"))
-        config_row.addWidget(self.config_combo, 1)
+        self.config_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.config_combo.setMinimumContentsLength(12)
+        self.config_combo.setAccessibleName(config_label.text())
+        config_label.setBuddy(self.config_combo)
+        self.config_combo.setToolTip(tr("Neue Optionen erhalten die Standardwerte des gewählten Kernels."))
         self.config_browse = button(tr("Datei wählen …"), self.choose_config)
-        config_row.addWidget(self.config_browse)
-        config_layout.addLayout(config_row)
-        content_layout.addWidget(configuration)
-        parallel, parallel_layout = card()
-        parallel_layout.addWidget(label(tr("2   Rechenleistung wählen"), "heading"))
-        parallel_layout.addWidget(label(tr('{cpus} CPU-Threads erkannt (wie nproc). Mehr Jobs beschleunigen den Build und benötigen mehr RAM.', cpus=self.system.cpus), "muted", True))
+        paths_grid.addWidget(config_label, 0, 0)
+        paths_grid.addWidget(self.config_combo, 0, 1)
+        paths_grid.addWidget(self.config_browse, 0, 2)
+        output_label = label(tr("Exportordner"), "muted")
+        self.output_edit = QLineEdit()
+        self.output_edit.setAccessibleName(tr("Ausgabeverzeichnis für Debian-Pakete"))
+        output_label.setBuddy(self.output_edit)
+        self.output_browse = button(tr("Ordner wählen …"), self.choose_output)
+        paths_grid.addWidget(output_label, 1, 0)
+        paths_grid.addWidget(self.output_edit, 1, 1)
+        paths_grid.addWidget(self.output_browse, 1, 2)
+        # One line per location keeps the row narrow enough for long translations.
+        space_grid = QGridLayout()
+        space_grid.setHorizontalSpacing(10)
+        space_grid.setVerticalSpacing(2)
+        self.workspace_space = label(tr("Wird geprüft …"), "emphasis")
+        self.export_space = label(tr("Wird geprüft …"), "emphasis")
+        space_grid.addWidget(label(tr("Arbeitsbereich"), "small"), 0, 0)
+        space_grid.addWidget(self.workspace_space, 0, 1)
+        space_grid.addWidget(label(tr("Exportordner"), "small"), 1, 0)
+        space_grid.addWidget(self.export_space, 1, 1)
+        self.space_minimum = label("", "small")
+        self.space_minimum.setToolTip(str(cache_home() / "jobs"))
+        space_grid.addWidget(self.space_minimum, 0, 2, 2, 1,
+                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        space_grid.setColumnStretch(2, 1)
+        paths_grid.addWidget(label(tr("Freier Speicher"), "muted"), 2, 0, Qt.AlignmentFlag.AlignTop)
+        paths_grid.addLayout(space_grid, 2, 1, 1, 2)
+        paths_grid.setColumnStretch(1, 1)
+        paths_layout.addLayout(paths_grid)
+        self.space_notice = label("", "warning", True)
+        self.space_notice.hide()
+        paths_layout.addWidget(self.space_notice)
+        content_layout.addWidget(paths_card)
+
+        jobs_card, jobs_layout = card()
+        jobs_layout.setContentsMargins(20, 16, 20, 16)
+        jobs_layout.setSpacing(8)
+        jobs_layout.addWidget(label(tr("Parallele Jobs"), "heading"))
+        jobs_layout.addWidget(label(tr('{cpus} CPU-Threads erkannt (wie nproc). Mehr Jobs beschleunigen den Build '
+                                       'und benötigen mehr RAM.', cpus=self.system.cpus), "muted", True))
         grid = QGridLayout()
         grid.setHorizontalSpacing(22)
-        grid.addWidget(label(tr("Kernel kompilieren"), "muted"), 0, 0)
-        grid.addWidget(label(tr("Debian-Pakete bauen"), "muted"), 0, 1)
+        grid.setVerticalSpacing(6)
+        compile_label = label(tr("Kernel kompilieren"), "small")
+        package_label = label(tr("Debian-Pakete bauen"), "small")
         self.build_jobs = QComboBox()
         self.package_jobs = QComboBox()
+        compile_label.setBuddy(self.build_jobs)
+        package_label.setBuddy(self.package_jobs)
+        grid.addWidget(compile_label, 0, 0)
+        grid.addWidget(package_label, 0, 1)
         recommended = max(1, min(self.system.cpus - 2, int(self.system.ram_gib / 2) or 1))
         choices = job_choices(self.system.cpus)
         recommended = max(n for n in choices if n <= recommended)
@@ -463,30 +626,24 @@ class MainWindow(QMainWindow):
         self.package_jobs.setAccessibleName(tr("Parallele Jobs für make bindeb-pkg"))
         grid.addWidget(self.build_jobs, 1, 0)
         grid.addWidget(self.package_jobs, 1, 1)
-        parallel_layout.addLayout(grid)
-        content_layout.addWidget(parallel)
-        output_card, output_layout = card()
-        output_layout.addWidget(label(tr("3   Pakete speichern"), "heading"))
-        output_layout.addWidget(label(tr("Alle .deb-Dateien landen zusammen mit Protokoll und Konfiguration "
-                                     "in einem neuen Unterordner deiner Wahl."), "muted", True))
-        output_row = QHBoxLayout()
-        self.output_edit = QLineEdit(str(default_output()))
-        self.output_edit.setAccessibleName(tr("Ausgabeverzeichnis für Debian-Pakete"))
-        output_row.addWidget(self.output_edit, 1)
-        self.output_browse = button(tr("Ordner wählen …"), self.choose_output)
-        output_row.addWidget(self.output_browse)
-        output_layout.addLayout(output_row)
-        self.cleanup_box = QCheckBox(tr("Download und Arbeitsordner nach erfolgreichem Export löschen"))
+        jobs_layout.addLayout(grid)
+        content_layout.addWidget(jobs_card)
+
+        self.advanced_button = button("", name="disclosure")
+        self.advanced_button.setCheckable(True)
+        self.advanced_button.setAccessibleName(tr("Erweiterte Optionen"))
+        content_layout.addWidget(self.advanced_button)
+        advanced, advanced_layout = card()
+        advanced_layout.setContentsMargins(20, 14, 20, 14)
+        advanced_layout.setSpacing(6)
+        self.cleanup_box = QCheckBox(tr("Arbeitsdateien nach erfolgreichem Export löschen"))
         self.cleanup_box.setChecked(True)
-        output_layout.addWidget(self.cleanup_box)
-        content_layout.addWidget(output_card)
-        adjustments, adjustments_layout = card()
-        adjustments_layout.addWidget(label(tr("Build-Optionen"), "heading"))
-        self.debug_box = QCheckBox(tr("Debugsymbole und BTF weglassen · spart Zeit und Speicherplatz"))
+        advanced_layout.addWidget(self.cleanup_box)
+        self.debug_box = QCheckBox(tr("Debugsymbole und BTF weglassen"))
         self.debug_box.setChecked(True)
         self.debug_box.setToolTip(tr("Entfernt Debug-Informationen und BTF. Für eBPF/Tracing mit BTF-Anforderung deaktivieren."))
-        adjustments_layout.addWidget(self.debug_box)
-        self.cert_box = QCheckBox(tr("Fehlende Zertifikatpfade automatisch bereinigen · Ubuntu/Canonical"))
+        advanced_layout.addWidget(self.debug_box)
+        self.cert_box = QCheckBox(tr("Fehlende Zertifikatpfade bereinigen"))
         self.cert_box.setChecked(True)
         self.cert_box.setToolTip(
             tr("Leert fehlende Zertifikatpfade wie debian/canonical-certs.pem und "
@@ -494,27 +651,32 @@ class MainWindow(QMainWindow):
             "Vorhandene Zertifikatdateien bleiben erhalten. Der Modulschlüssel "
             "certs/signing_key.pem wird beim Build automatisch erzeugt. "
             "Die ursprüngliche /boot/config-Datei bleibt unverändert."))
-        adjustments_layout.addWidget(self.cert_box)
-        adjustments_layout.addWidget(label(tr("Der eigene Kernel erhält den Suffix -pmk. Alle Änderungen werden "
-                                           "in kernel.config und config-changes.diff gespeichert."), "small", True))
-        content_layout.addWidget(adjustments)
-        expert, expert_layout = card("notice")
-        expert_layout.addWidget(label(tr("Für Linux-Profis und Enthusiasten"), "heading"))
+        advanced_layout.addWidget(self.cert_box)
         self.menuconfig_box = QCheckBox(tr("Vor dem Kompilieren make menuconfig öffnen"))
         self.menuconfig_box.setToolTip(tr("Optionale manuelle Kernel-Konfiguration. Nur verwenden, "
                                        "wenn du die Folgen der gewählten Optionen kennst."))
-        expert_layout.addWidget(self.menuconfig_box)
-        expert_layout.addWidget(label(tr("Du solltest wissen, was du änderst: Fehlerhafte Optionen können "
-                                      "Treiber entfernen oder dazu führen, dass der Kernel nicht startet."), "error", True))
-        expert_layout.addWidget(label(tr("menuconfig öffnet sich in einem eigenen Terminal. Speichere in .config "
-                                      "und beende das Menü. Danach prüfst du die Änderungen und wählst "
-                                      "„Build fortsetzen“ oder „Build abbrechen“."), "muted", True))
-        expert_layout.addWidget(label(tr("Die Build-Optionen oben werden vorher angewendet. Deine danach "
-                                      "gespeicherten Menüeinstellungen werden übernommen. Für das Terminal "
-                                      "wird xterm benötigt; die Funktion ist bei jedem App-Start ausgeschaltet."), "small", True))
-        content_layout.addWidget(expert)
+        advanced_layout.addWidget(self.menuconfig_box)
+        config_help = label(tr("Speichere in .config und beende das xterm-Menü. Danach prüfst du die Änderungen. "
+                               "Fehlerhafte Optionen können Treiber entfernen oder den Kernelstart verhindern."),
+                            "warning", True)
+        config_help.hide()
+        self.menuconfig_box.toggled.connect(config_help.setVisible)
+        advanced_layout.addWidget(config_help)
+        content_layout.addWidget(advanced)
         content_layout.addStretch()
-        layout.addWidget(scrollable(content), 1)
+        options_scroll = scrollable(content)
+
+        def toggle_advanced(expanded: bool):
+            self.advanced_button.setText(("▾  " if expanded else "▸  ") + tr("Erweiterte Optionen"))
+            advanced.setVisible(expanded)
+            if expanded:
+                QTimer.singleShot(0, lambda: options_scroll.ensureWidgetVisible(advanced, 0, 0))
+
+        self.advanced_button.toggled.connect(toggle_advanced)
+        toggle_advanced(False)
+        self.output_edit.textChanged.connect(self.schedule_storage)
+        self.debug_box.toggled.connect(self.schedule_storage)
+        layout.addWidget(options_scroll, 1)
         self.build_notice = label("", "error", True)
         layout.addWidget(self.build_notice)
         actions = QHBoxLayout()
@@ -615,31 +777,37 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(18)
+        layout.setSpacing(12)
         layout.addWidget(label(tr("Verwalte die installierten Kernel und bereinige nicht mehr benötigte Versionen und Konfigurationsreste."), "muted", True))
         notice, notice_layout = card("notice")
+        notice_layout.setContentsMargins(20, 14, 20, 14)
+        notice_layout.setSpacing(8)
         notice_layout.addWidget(label(tr('Laufender Kernel: {kernel} · geschützt', kernel=self.system.kernel), "heading"))
         notice_layout.addWidget(label(tr("Der laufende Kernel kann nicht ausgewählt werden. Mindestens ein "
                                      "installierter Kernel bleibt erhalten. Exportierte .deb-Dateien und "
                                      "Build-Protokolle werden bei der Deinstallation nicht gelöscht."), "muted", True))
         layout.addWidget(notice)
+        kernels, kernels_layout = card()
+        kernels_layout.setContentsMargins(18, 14, 18, 12)
+        kernels_layout.setSpacing(10)
         header = QHBoxLayout()
         self.kernel_count = label(tr("Installierte Kernel"), "heading")
         header.addWidget(self.kernel_count, 1)
         self.kernel_refresh_button = button(tr("↻  Aktualisieren"), self.refresh_installed_kernels)
         header.addWidget(self.kernel_refresh_button)
-        layout.addLayout(header)
+        kernels_layout.addLayout(header)
         self.kernel_list = QListWidget()
         self.kernel_list.setSpacing(2)
         self.kernel_list.setAccessibleName(tr("Kernel und Konfigurationsreste zur Deinstallation auswählen"))
         self.kernel_list.itemChanged.connect(self.update_kernel_selection)
-        layout.addWidget(self.kernel_list, 1)
+        kernels_layout.addWidget(self.kernel_list, 1)
         self.kernel_error = label("", "error", True)
         self.kernel_error.hide()
-        layout.addWidget(self.kernel_error)
-        layout.addWidget(label(tr("Zugehörige Image-, Modul- und Header-Pakete werden mitsamt ihren Konfigurationsdateien entfernt. "
-                               "Gemeinsam verwendete Header bleiben für andere Kernel erhalten. "
-                               "Vor dem Entfernen kannst du die genaue Paketliste prüfen."), "small", True))
+        kernels_layout.addWidget(self.kernel_error)
+        kernels_layout.addWidget(label(tr("Zugehörige Image-, Modul- und Header-Pakete werden mitsamt ihren Konfigurationsdateien entfernt. "
+                                          "Gemeinsam verwendete Header bleiben für andere Kernel erhalten. "
+                                          "Vor dem Entfernen kannst du die genaue Paketliste prüfen."), "small", True))
+        layout.addWidget(kernels, 1)
         actions = QHBoxLayout()
         self.kernel_selection = label(tr("Noch keine Kernel zur Deinstallation ausgewählt"), "muted", True)
         actions.addWidget(self.kernel_selection, 1)
@@ -653,8 +821,34 @@ class MainWindow(QMainWindow):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(18)
-        layout.addWidget(label(tr("Alles, was dein System für den Build braucht, auf einen Blick."), "muted", True))
+        layout.setSpacing(14)
+        appearance, appearance_layout = card()
+        appearance_layout.addWidget(label(tr("Darstellung"), "heading"))
+        self.glass_box = QCheckBox(tr("Glaseffekt mit Weichzeichnung"))
+        self.glass_box.setChecked(self.glass.enabled)
+        self.glass_box.toggled.connect(self.set_glass_enabled)
+        appearance_layout.addWidget(self.glass_box)
+        transparency = QHBoxLayout()
+        transparency.setSpacing(12)
+        transparency_label = label(tr("Transparenz"), "muted")
+        self.transparency_slider = QSlider(Qt.Orientation.Horizontal)
+        self.transparency_slider.setRange(0, MAX_TRANSPARENCY)
+        self.transparency_slider.setSingleStep(5)
+        self.transparency_slider.setPageStep(10)
+        self.transparency_slider.setValue(self.glass.transparency)
+        self.transparency_slider.setAccessibleName(tr("Transparenz des Fensters"))
+        transparency_label.setBuddy(self.transparency_slider)
+        self.transparency_value = label("", "muted")
+        self.transparency_value.setMinimumWidth(48)
+        self.transparency_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        transparency.addWidget(transparency_label)
+        transparency.addWidget(self.transparency_slider, 1)
+        transparency.addWidget(self.transparency_value)
+        self.transparency_slider.valueChanged.connect(self.set_transparency)
+        appearance_layout.addLayout(transparency)
+        self.appearance_notice = label("", "muted", True)
+        appearance_layout.addWidget(self.appearance_notice)
+        layout.addWidget(appearance)
         language_card, language_layout = card()
         language_layout.addWidget(label(tr("Sprache / Language"), "heading"))
         self.language_combo = QComboBox()
@@ -700,7 +894,7 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.dependencies_button)
         actions.addStretch()
         dep_layout.addLayout(actions)
-        layout.addWidget(dep_card)
+        layout.insertWidget(0, dep_card)
         note, note_layout = card("notice")
         note_layout.addWidget(label(tr("Vor dem ersten Build"), "heading"))
         note_layout.addWidget(label(tr("Je nach Konfiguration braucht ein Kernel-Build viel Zeit und mehrere "
@@ -711,19 +905,78 @@ class MainWindow(QMainWindow):
         layout.addStretch()
         return scrollable(page)
 
+    def _history_page(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+        tools = QHBoxLayout()
+        tools.setSpacing(10)
+        tools.addWidget(label(tr("Protokolle, Paketordner und Konfigurationsänderungen deiner bisherigen Builds."),
+                              "muted", True), 1)
+        tools.addWidget(button(tr("Exporte einlesen …"), self.add_history_folder))
+        tools.addWidget(button(tr("↻  Aktualisieren"), self.refresh_history))
+        layout.addLayout(tools)
+        self.history_status = label("", "muted", True)
+        layout.addWidget(self.history_status)
+        content = QHBoxLayout()
+        content.setSpacing(12)
+        entries, entries_layout = card()
+        entries_layout.setContentsMargins(12, 12, 12, 8)
+        self.history_list = QListWidget()
+        self.history_list.setAccessibleName(tr("Build-Verlauf"))
+        self.history_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.history_list.itemSelectionChanged.connect(self.select_history_entry)
+        entries_layout.addWidget(self.history_list)
+        content.addWidget(entries, 3)
+        self.history_card, details = card()
+        details.setContentsMargins(16, 16, 16, 16)
+        self.history_title = label("", "heading", True)
+        self.history_outcome = label("", "muted", True)
+        self.history_path = label("", "small", True)
+        self.history_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        details.addWidget(self.history_title)
+        details.addWidget(self.history_outcome)
+        details.addWidget(self.history_path)
+        details.addSpacing(6)
+        self.history_open = button(tr("Paketordner öffnen"), self.open_history_folder, "primary")
+        self.history_log = button(tr("Protokoll ansehen"), self.preview_history_log)
+        self.history_diff = button(tr("Konfigurationsänderungen"), self.preview_history_diff)
+        details.addWidget(self.history_open)
+        details.addWidget(self.history_log)
+        details.addWidget(self.history_diff)
+        details.addStretch()
+        self.history_card.hide()
+        content.addWidget(self.history_card, 2, Qt.AlignmentFlag.AlignTop)
+        layout.addLayout(content, 1)
+        return page
+
     def navigate(self, index: int):
+        focus = self.focusWidget()
+        # Qt would move the focus of a hidden page to an arbitrary control, for example "Hilfe".
+        leaving = focus is not None and self.stack.currentWidget().isAncestorOf(focus)
         self.stack.setCurrentIndex(index)
         self.nav_group.button(index).setChecked(True)
+        self.connection.setVisible(index == 0)
+        if focus is None or leaving or (focus in self.nav_group.buttons() and focus is not self.nav_group.button(index)):
+            # A focus frame on another navigation entry would look like a second selection.
+            self.page_focus[index].setFocus(Qt.FocusReason.OtherFocusReason)
         self.page_title.setText((tr("Dein nächster Kernel"), tr("Alles für deinen Build"), tr("Vom Quellcode zum Kernel"),
-                                 tr("Deine installierten Kernel"), tr("Dein System ist die Basis"))[index])
+                                 tr("Deine installierten Kernel"), tr("Dein System ist die Basis"),
+                                 tr("Build-Verlauf"))[index])
         if index == PAGE_INSTALLED and self.kernels_stale:
             self.refresh_installed_kernels()
+        elif index == PAGE_HISTORY:
+            self.refresh_history()
+        elif index == 1:
+            self.schedule_storage()
 
     def _load_settings(self):
         self.language_combo.blockSignals(True)
         self.language_combo.setCurrentIndex(self.language_combo.findData(language_preference(self.settings)))
         self.language_combo.blockSignals(False)
-        self.output_edit.setText(self.settings.value("output", str(default_output()), type=str))
+        self.output_edit.setText(self.settings.value("output", str(self.default_export), type=str))
+        self.refresh_series_preference()
         for key, combo in (("build_jobs", self.build_jobs), ("package_jobs", self.package_jobs)):
             value = self.settings.value(key, combo.currentData(), type=int)
             index = combo.findData(value)
@@ -731,6 +984,46 @@ class MainWindow(QMainWindow):
                 combo.setCurrentIndex(index)
         for key, box in (("cleanup", self.cleanup_box), ("skip_debug", self.debug_box), ("repair_certificates", self.cert_box)):
             box.setChecked(self.settings.value(key, True, type=bool))
+
+    def apply_style(self):
+        self.setStyleSheet(stylesheet(self.glass.enabled, str(ASSETS / "check.svg"), str(ASSETS / "chevron.svg")))
+
+    def set_glass_enabled(self, enabled: bool):
+        # Unlike the language, the appearance changes immediately.
+        self.glass.set_enabled(enabled)
+        self.apply_style()
+        self.settings.setValue("glass_effect", enabled)
+        self.settings.sync()
+        self.update_appearance()
+        if self.settings.status() != self.settings.Status.NoError:
+            self.appearance_notice.setText(tr("Die Einstellung konnte nicht gespeichert werden."))
+
+    def set_transparency(self, value: int):
+        self.glass.set_transparency(value)
+        self.settings.setValue("transparency", self.glass.transparency)
+        self.update_appearance()
+
+    def update_appearance(self):
+        glass = self.glass
+        self.transparency_slider.setEnabled(glass.enabled and glass.translucent)
+        self.transparency_value.setText(tr("{value} %", value=glass.transparency))
+        if not glass.enabled:
+            text = tr("Klassische, deckende Darstellung ohne Transparenz.")
+        elif glass.loading:
+            text = tr("Hintergrundbild wird geladen …")
+        elif glass.source == "kwin":
+            text = tr("KDE zeichnet den Desktop hinter dem Fenster weich.")
+        elif glass.source == "wallpaper" and glass.translucent:
+            text = tr("Der Desktop scheint durch Fenster und Glasflächen. Dein Hintergrundbild sorgt im "
+                      "Fensterhintergrund für die Weichzeichnung.")
+        elif glass.source == "wallpaper":
+            text = tr("Ohne Compositor ist das Fenster nicht durchsichtig. Dein Hintergrundbild wird "
+                      "weichgezeichnet dargestellt.")
+        elif glass.source == "tint":
+            text = tr("Der Desktop scheint durch. Für die Weichzeichnung wurde kein Hintergrundbild gefunden.")
+        else:
+            text = tr("Echte Transparenz ist hier nicht möglich. Hinter dem Glas liegt ein eigenes Farbmotiv.")
+        self.appearance_notice.setText(text)
 
     def save_language_preference(self):
         # Keep the current session and its workers in their startup language.
@@ -777,27 +1070,82 @@ class MainWindow(QMainWindow):
 
     def on_releases(self, releases: list[Release]):
         self.current_releases = releases
+        self.refresh_series_preference()
         self.merge_releases()
-        stable = next((r for r in releases if r.channel == "stable" and r.buildable), None)
-        if stable:
-            self.hero_version.setText("Linux " + stable.version)
-            date = self.format_date(stable.date)
-            self.hero_detail.setText(tr('Veröffentlicht am {date} · OpenPGP-signiertes Quellarchiv', date=date))
-            current = version_key(upstream_version(self.system.kernel))
-            latest = version_key(stable.version)
-            if current == latest:
-                self.hero_status.setText(tr('✓  Dein System läuft bereits auf dem neuesten stabilen Kernel (Linux {version}). Ein Update ist aktuell nicht erforderlich.', version=stable.version))
-            elif current > latest:
-                self.hero_status.setText(tr('Dein aktiver Kernel {kernel} ist neuer als das aktuelle stabile Release. Ein Update ist aktuell nicht erforderlich.', kernel=self.system.kernel))
-            else:
-                self.hero_status.setText(tr("Ein neueres stabiles Release als dein aktiver Kernel ist verfügbar."))
-            self.hero_status.show()
-        else:
-            self.hero_version.setText(tr("LTS verfügbar"))
-            self.hero_detail.setText(tr("Wähle ein gepflegtes Release aus der Liste."))
-            self.hero_status.hide()
+        self.update_recommendation()
         self.connection.setText(tr("●  kernel.org verbunden"))
         self.footer_status.setText(tr("Release-Liste aktualisiert · {time}", time=time.strftime("%H:%M")))
+
+    def refresh_series_preference(self):
+        preferred = self.settings.value("preferred_series", "stable", type=str)
+        series = {kernel_series(release.version) for release in self.current_releases
+                  if release.channel == "longterm" and release.buildable}
+        if re.fullmatch(r"[1-9]\d{0,3}\.\d{1,4}", preferred):
+            series.add(preferred)
+        combo = self.series_preference
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem(tr("Stable"), "stable")
+        for value in sorted(series, key=version_key, reverse=True):
+            combo.addItem(f"Linux {value}.x LTS", value)
+        combo.setCurrentIndex(max(0, combo.findData(preferred)))
+        combo.blockSignals(False)
+
+    def save_series_preference(self):
+        self.settings.setValue("preferred_series", self.series_preference.currentData())
+        self.settings.sync()
+        if self.current_releases:
+            self.update_recommendation()
+            self.populate_releases(prefer_recommendation=True)
+        if self.settings.status() != self.settings.Status.NoError:
+            self.footer_status.setText(tr("Die Einstellung konnte nicht gespeichert werden."))
+
+    def recommended_release(self) -> Release | None:
+        preferred = self.series_preference.currentData()
+        candidates = (release for release in self.current_releases if release.buildable and (
+            release.channel == "stable" if preferred == "stable" else
+            release.channel == "longterm" and kernel_series(release.version) == preferred))
+        return max(candidates, key=lambda release: version_key(release.version), default=None)
+
+    def update_recommendation(self):
+        preferred = self.series_preference.currentData()
+        self.hero_heading.setText(tr("NEUESTES STABILES RELEASE") if preferred == "stable"
+                                  else tr("NEUESTES LTS-RELEASE"))
+        release = self.recommended_release()
+        if release is None:
+            self.hero_status.hide()
+            if preferred == "stable":
+                self.hero_version.setText(tr("Kein Stable verfügbar"))
+                self.hero_detail.setText(tr("Wähle ein gepflegtes Release aus der Liste."))
+            else:
+                self.hero_version.setText(tr("Keine gepflegte Version"))
+                self.hero_detail.setText(tr("kernel.org meldet derzeit kein signiertes LTS-Release für Linux {series}.x.",
+                                            series=preferred))
+            return
+        self.hero_version.setText("Linux " + release.version)
+        date = self.format_date(release.date)
+        self.hero_detail.setText(tr("Veröffentlicht am {date} · OpenPGP-signiertes Quellarchiv", date=date))
+        self.hero_status.setText(self.recommendation_status(release))
+        self.hero_status.show()
+
+    def recommendation_status(self, release: Release) -> str:
+        current = version_key(upstream_version(self.system.kernel))
+        latest = version_key(release.version)
+        if release.channel == "longterm":
+            if current[:2] != latest[:2]:
+                return tr("Dein aktiver Kernel {kernel} gehört zu einer anderen Reihe.", kernel=self.system.kernel)
+            if current == latest:
+                return tr("Dein System läuft bereits auf dem neuesten Release dieser LTS-Reihe.")
+            if current > latest:
+                return tr("Dein aktiver Kernel {kernel} ist neuer als dieses LTS-Release.", kernel=self.system.kernel)
+            return tr("Für deine LTS-Reihe ist ein neueres Patch-Release verfügbar.")
+        if current == latest:
+            return tr("✓  Dein System läuft bereits auf dem neuesten stabilen Kernel (Linux {version}). Ein Update ist aktuell nicht erforderlich.",
+                      version=release.version)
+        if current > latest:
+            return tr("Dein aktiver Kernel {kernel} ist neuer als das aktuelle stabile Release. Ein Update ist aktuell nicht erforderlich.",
+                      kernel=self.system.kernel)
+        return tr("Ein neueres stabiles Release als dein aktiver Kernel ist verfügbar.")
 
     def load_archive_releases(self):
         if self.worker or self.running:
@@ -846,8 +1194,10 @@ class MainWindow(QMainWindow):
         pattern = re.sub(r"(?<!y)yy(?!y)", "yyyy", locale.dateFormat(locale.FormatType.ShortFormat))
         return locale.toString(parsed, pattern)
 
-    def populate_releases(self):
+    def populate_releases(self, *, prefer_recommendation: bool = False):
         selected = self.selected_release()
+        recommended = self.recommended_release()
+        target = (recommended or selected) if prefer_recommendation else (selected or recommended)
         major = self.series_filter.currentData()
         search = self.version_search.text().strip().lower().removeprefix("linux").strip().removeprefix("v")
         self.release_list.blockSignals(True)
@@ -865,7 +1215,7 @@ class MainWindow(QMainWindow):
             if not release.buildable:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled & ~Qt.ItemFlag.ItemIsSelectable)
             self.release_list.addItem(item)
-            if selected and selected.version == release.version and release.buildable:
+            if target and target.version == release.version and release.buildable:
                 self.release_list.setCurrentItem(item)
         if self.release_list.currentRow() < 0:
             for row in range(self.release_list.count()):
@@ -881,8 +1231,8 @@ class MainWindow(QMainWindow):
             self.release_hint.setText(tr("Archiv-Versionen lassen sich erneut bauen und installieren. "
                                       "Vorabversionen werden nur angezeigt und sind nicht baubar."))
         else:
-            self.release_hint.setText(tr("Stable erhält aktuelle Fehlerkorrekturen. LTS bietet langfristige Pflege. "
-                                      "Über „Ältere Versionen laden“ findest du frühere Releases aller Reihen."))
+            self.release_hint.setText(tr("Stable erhält aktuelle Korrekturen. LTS bietet Langzeitpflege. "
+                                         "„Ältere Versionen laden“ öffnet das Archiv."))
         self.select_release()
 
     def selected_release(self) -> Release | None:
@@ -895,14 +1245,15 @@ class MainWindow(QMainWindow):
         self.next_button.setEnabled(bool(release) and not self.running)
         self.build_button.setEnabled(bool(release) and not self.running and self.system.debian)
         self.selected_label.setText(tr('Ausgewählt: Linux {version}', version=release.version) if release else tr("Noch kein Kernel ausgewählt"))
-        self.options_summary.setText(tr('Linux {version} · {label} · Originalquelle kernel.org', version=release.version, label=release.label) if release else tr("Wähle zuerst einen Kernel im ersten Schritt."))
+        self.options_summary.setText(tr("Linux {version} · {label}", version=release.version, label=release.label)
+                                     if release else tr("Wähle zuerst einen Kernel im ersten Schritt."))
 
     def refresh_configs(self):
         self.config_combo.clear()
         try:
             for path in boot_configs():
                 suffix = tr(" · aktiv") if path.name == "config-" + self.system.kernel else ""
-                self.config_combo.addItem(str(path) + suffix, str(path))
+                self.add_config(path, suffix)
         except KernelError as exc:
             self.build_notice.setText(str(exc))
         if not self.config_combo.count():
@@ -913,14 +1264,177 @@ class MainWindow(QMainWindow):
         if path:
             index = self.config_combo.findData(path)
             if index < 0:
-                self.config_combo.addItem(path, path)
+                self.add_config(Path(path))
                 index = self.config_combo.count() - 1
             self.config_combo.setCurrentIndex(index)
+
+    def add_config(self, path: Path, suffix: str = ""):
+        self.config_combo.addItem(str(path) + suffix, str(path))
+        self.config_combo.setItemData(self.config_combo.count() - 1, str(path), Qt.ItemDataRole.ToolTipRole)
 
     def choose_output(self):
         path = QFileDialog.getExistingDirectory(self, tr("Paketverzeichnis wählen"), self.output_edit.text())
         if path:
             self.output_edit.setText(path)
+
+    def output_directory(self) -> Path | None:
+        value = self.output_edit.text().strip()
+        if not value or "\0" in value:
+            return None
+        try:
+            path = Path(value).expanduser()
+        except RuntimeError:
+            return None
+        return path if path.is_absolute() else None
+
+    def schedule_storage(self):
+        if self.stack.currentIndex() != 1:
+            return
+        minimum = workspace_minimum(self.debug_box.isChecked()) // GIB
+        self.space_minimum.setText(tr("Mindestens {size} GiB nötig", size=minimum))
+        self.workspace_space.setText(tr("Wird geprüft …"))
+        self.export_space.setText(tr("Wird geprüft …") if self.output_directory() else tr("Ordner auswählen"))
+        self.space_notice.hide()
+        self.space_timer.start()
+
+    def refresh_storage(self):
+        if self.stack.currentIndex() != 1 or self.space_request is not None:
+            return
+        output = self.output_directory()
+        self.space_request = (output, self.debug_box.isChecked())
+        workspace = cache_home() / "jobs"
+        FileQuery(lambda: (read_space(workspace), read_space(output)), self.on_storage).start()
+
+    def on_storage(self, result):
+        request, self.space_request = self.space_request, None
+        output = self.output_directory()
+        skip_debug = self.debug_box.isChecked()
+        if request != (output, skip_debug):
+            self.schedule_storage()
+            return
+        workspace, export = (None, None) if isinstance(result, Exception) else result
+        self.workspace_space.setText(self.space_text(workspace))
+        self.export_space.setText(self.space_text(export) if output else tr("Ordner auswählen"))
+        notices = []
+        if workspace is not None and workspace[0] < workspace_minimum(skip_debug):
+            notices.append(tr("Im Arbeitsbereich ist zu wenig Platz für den Build."))
+        if export is not None:
+            if export[0] <= EXPORT_OVERHEAD:
+                notices.append(tr("Im Exportordner ist zu wenig Platz für Pakete."))
+            elif export[0] < GIB:
+                notices.append(tr("Im Exportordner ist weniger als 1 GiB frei."))
+        self.space_notice.setText(" ".join(notices))
+        self.space_notice.setVisible(bool(notices))
+
+    @staticmethod
+    def space_text(space: tuple[int, int] | None) -> str:
+        if space is None:
+            return tr("Nicht verfügbar")
+        free = space[0]
+        if free < GIB:
+            return tr("{size} MiB frei", size=format_number(free / 1024**2, 0))
+        return tr("{size} GiB frei", size=format_number(free / GIB))
+
+    def history_folders(self) -> list[Path]:
+        values = self.settings.value("history_folders", [], type=list)
+        return [Path(value) for value in values if isinstance(value, str) and value.startswith("/") and "\0" not in value]
+
+    def add_history_folder(self):
+        path = QFileDialog.getExistingDirectory(self, tr("Paketexporte einlesen"),
+                                                str(self.output_directory() or self.default_export))
+        if not path:
+            return
+        paths = dict.fromkeys([*self.history_folders(), Path(path)])
+        self.settings.setValue("history_folders", [str(folder) for folder in paths])
+        self.settings.sync()
+        self.refresh_history()
+        if self.settings.status() != self.settings.Status.NoError:
+            self.footer_status.setText(tr("Die Einstellung konnte nicht gespeichert werden."))
+
+    def refresh_history(self):
+        if self.history_loading:
+            self.history_refresh_pending = True
+            return
+        self.history_status.setText(tr("Wird geladen …"))
+        self.history_status.show()
+        self.history_loading = True
+        folders = [self.default_export, *self.history_folders()]
+        output = self.output_directory()
+        if output is not None:
+            folders.append(output)
+        state = state_home()
+        FileQuery(lambda: load_history(state, folders), self.on_history).start()
+
+    def on_history(self, entries):
+        self.history_loading = False
+        if self.history_refresh_pending:
+            self.history_refresh_pending = False
+            self.refresh_history()
+            return
+        if isinstance(entries, Exception):
+            self.history_status.setText(tr("Der Build-Verlauf konnte nicht geladen werden."))
+            return
+        selected = self.selected_history_entry()
+        self.history_list.blockSignals(True)
+        self.history_list.clear()
+        selected_row = 0
+        for row, entry in enumerate(entries):
+            item = QListWidgetItem("Linux " + entry.version + "\n" + self.history_status_text(entry))
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            self.history_list.addItem(item)
+            if selected and entry.log_path == selected.log_path:
+                selected_row = row
+        self.history_list.setCurrentRow(selected_row if entries else -1)
+        self.history_list.blockSignals(False)
+        self.history_status.setText("" if entries else tr("Noch keine Builds erfasst. Vorhandene Paketordner kannst du einlesen."))
+        self.history_status.setVisible(not entries)
+        self.select_history_entry()
+
+    @staticmethod
+    def history_status_text(entry: HistoryEntry) -> str:
+        status = {"exported": tr("Exportiert"), "failed": tr("Fehlgeschlagen"),
+                  "cancelled": tr("Abgebrochen"), "pending": tr("Ohne Abschluss")}[entry.outcome]
+        created = QDateTime.fromSecsSinceEpoch(int(entry.created.timestamp()))
+        locale = QLocale()
+        return status + " · " + locale.toString(created, locale.FormatType.ShortFormat)
+
+    def selected_history_entry(self) -> HistoryEntry | None:
+        item = self.history_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def select_history_entry(self):
+        entry = self.selected_history_entry()
+        self.history_card.setVisible(bool(entry))
+        if entry:
+            self.history_title.setText("Linux " + entry.version)
+            self.history_outcome.setText(self.history_status_text(entry))
+            self.history_path.setText(str(entry.directory or entry.log_path))
+            self.history_open.setVisible(entry.directory is not None)
+            self.history_diff.setVisible(entry.directory is not None)
+
+    def open_history_folder(self):
+        entry = self.selected_history_entry()
+        if entry and entry.directory:
+            if not entry.directory.is_dir() or not QDesktopServices.openUrl(QUrl.fromLocalFile(str(entry.directory))):
+                QMessageBox.warning(self, tr("Paketordner öffnen"), tr("Der Paketordner ist nicht verfügbar."))
+
+    def preview_history_log(self):
+        entry = self.selected_history_entry()
+        if entry:
+            paths = (entry.log_path,)
+            if entry.directory is not None and entry.log_path != entry.directory / "build.log":
+                paths += (entry.directory / "build.log",)
+            self.show_history_preview(tr("Build-Protokoll"), paths, tail=True)
+
+    def preview_history_diff(self):
+        entry = self.selected_history_entry()
+        if entry and entry.directory:
+            self.show_history_preview(tr("Konfigurationsänderungen"), (entry.directory / "config-changes.diff",), tail=False)
+
+    def show_history_preview(self, title: str, paths: tuple[Path, ...], *, tail: bool):
+        dialog = HistoryPreviewDialog(title, paths, tail=tail, parent=self)
+        dialog.exec()
+        dialog.deleteLater()
 
     def refresh_installed_kernels(self):
         if self.worker or self.running:
@@ -1055,10 +1569,11 @@ class MainWindow(QMainWindow):
 
     def set_busy(self, busy: bool):
         self.running = busy
+        focus = self.focusWidget()
         for widget in (self.config_combo, self.config_browse, self.output_edit, self.output_browse,
                        self.build_jobs, self.package_jobs, self.cleanup_box, self.debug_box,
                        self.cert_box, self.menuconfig_box, self.release_list, self.show_rc, self.refresh_button, self.check_button,
-                       self.series_filter, self.version_search, self.archive_button,
+                       self.series_filter, self.series_preference, self.version_search, self.archive_button,
                        self.kernel_list, self.kernel_refresh_button):
             widget.setEnabled(not busy)
         self.cancel_button.setEnabled(busy and self.worker_kind == "build")
@@ -1067,6 +1582,14 @@ class MainWindow(QMainWindow):
         self.update_kernel_selection()
         self.select_release()
         self.refresh_system()
+        if busy and focus is not None and not focus.isEnabled():
+            # Qt hands the focus of a disabled control to the next one, often "Hilfe".
+            self.busy_focus = (focus, self.focusWidget())
+        elif not busy and self.busy_focus is not None:
+            previous, moved = self.busy_focus
+            self.busy_focus = None
+            if self.focusWidget() is moved and previous.isVisible() and previous.isEnabled():
+                previous.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def start_build(self):
         if self.worker or self.running:
@@ -1079,7 +1602,11 @@ class MainWindow(QMainWindow):
         if not config:
             self.build_notice.setText(tr("Bitte zuerst eine Kernel-Konfiguration wählen."))
             return
-        options = BuildOptions(release, Path(config), Path(self.output_edit.text().strip()).expanduser(),
+        output = self.output_directory()
+        if output is None:
+            self.build_notice.setText(tr("Bitte ein absolutes Ausgabeverzeichnis auswählen."))
+            return
+        options = BuildOptions(release, Path(config), output,
                                self.build_jobs.currentData(), self.package_jobs.currentData(),
                                self.debug_box.isChecked(), self.cert_box.isChecked(), self.cleanup_box.isChecked(),
                                menuconfig=self.menuconfig_box.isChecked())
@@ -1302,6 +1829,8 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
         elif self.pending_kernel_refresh and self.worker is None:
             QTimer.singleShot(0, self.refresh_installed_kernels)
+        if kind == "build" and not self.close_pending and self.stack.currentIndex() == PAGE_HISTORY:
+            self.refresh_history()
 
     def cancel_build(self, *, offer_cleanup: bool = True):
         if self.worker and self.worker_kind == "build":
@@ -1394,16 +1923,18 @@ class MainWindow(QMainWindow):
         self.progress_bar.setRange(0, 0)
 
         def task(worker):
-            install_packages(self.result, CommandRunner(worker.cancel, worker.logged.emit))
+            return install_packages(self.result, CommandRunner(worker.cancel, worker.logged.emit))
 
-        def done(_):
+        def done(warning):
             self.kernels_stale = True
             self.stage_title.setText(tr("Installation abgeschlossen"))
-            self.stage_detail.setText(tr("Du kannst den neuen Kernel nach einem Neustart verwenden."))
+            self.stage_detail.setText(tr("Du kannst den neuen Kernel nach einem Neustart verwenden.")
+                                      + ("\n" + warning if warning else ""))
             self.result_title.setText(tr("Installiert · Linux ") + self.result.version)
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(100)
-            self.footer_status.setText(tr("Kernel installiert · Neustart bei Gelegenheit"))
+            self.footer_status.setText(tr("Kernel installiert · Debugsymbole fehlen") if warning
+                                       else tr("Kernel installiert · Neustart bei Gelegenheit"))
 
         self._launch_worker("install", task, done)
         self.set_busy(True)
@@ -1448,9 +1979,10 @@ class MainWindow(QMainWindow):
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(16)
-        content_layout.addWidget(label(tr("1. Wähle Stable oder LTS von kernel.org. Über „Ältere Versionen laden“ "
-                               "kannst du auch frühere Releases auswählen; Kernelreihe und Suche grenzen die Liste ein.\n\n"
-                               "2. Übernimm deine /boot-Konfiguration, wähle die Anzahl der Jobs und einen Paketordner.\n\n"
+        content_layout.addWidget(label(tr("1. Wähle ein Release von kernel.org. Unter „Bevorzugte Reihe“ kannst du "
+                               "Stable oder eine gepflegte LTS-Reihe speichern.\n\n"
+                               "2. Übernimm deine /boot-Konfiguration, wähle den Exportordner, prüfe den freien "
+                               "Speicher und lege die Anzahl paralleler Jobs fest.\n\n"
                                "3. Starte den Build. Nach dem Export kannst du die fertigen Pakete installieren."), wrap=True))
         content_layout.addWidget(label(tr("Der Ablauf verwendet make oldconfig mit Standardantworten, make -jN und "
                                "make bindeb-pkg -jN. Kompiliert wird mit deinem Benutzerkonto. "
@@ -1460,9 +1992,13 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(label(tr("Unter „Installierte Kernel“ kannst du ältere Versionen auswählen und "
                                "deinstallieren. Der laufende Kernel ist geschützt. Vor dem Entfernen "
                                "werden die Paketabhängigkeiten und die genaue Paketliste geprüft."), "muted", True))
-        content_layout.addWidget(label(tr("Für erfahrene Nutzer bietet „Build vorbereiten“ optional make menuconfig. "
+        content_layout.addWidget(label(tr("Für erfahrene Nutzer bieten die erweiterten Optionen make menuconfig. "
                                "Du bearbeitest die kopierte Konfiguration im Terminal und prüfst danach "
                                "die Änderungen. Falsche Kerneloptionen können den Kernel unbootbar machen."), "muted", True))
+        content_layout.addWidget(label(tr("Unter „Build-Verlauf“ findest du Protokolle, Paketordner und "
+                               "Konfigurationsänderungen früherer Builds."), "muted", True))
+        content_layout.addWidget(label(tr("Unter „Systemcheck → Darstellung“ schaltest du den Glaseffekt ein oder aus "
+                               "und stellst ein, wie stark der Desktop durch das Fenster scheint."), "muted", True))
         content_layout.addWidget(label(tr("Bei Fehlern: Protokoll speichern und die letzten Fehlermeldungen prüfen. "
                                "Der Arbeitsordner bleibt erhalten, bis du ihn selbst löschst. "
                                "Nach einem Klick auf „Build abbrechen“ kannst du die Arbeitsdateien "
@@ -1480,6 +2016,10 @@ class MainWindow(QMainWindow):
         controls.rejected.connect(dialog.reject)
         layout.addWidget(controls)
         dialog.exec()
+
+    def moveEvent(self, event: QMoveEvent):
+        super().moveEvent(event)
+        self.glass.window_moved()
 
     def closeEvent(self, event: QCloseEvent):
         if self.worker is not None:

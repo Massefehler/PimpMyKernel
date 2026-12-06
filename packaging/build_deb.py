@@ -68,6 +68,7 @@ def main() -> int:
             "Section: admin\nPriority: optional\n"
             "Depends: python3 (>= 3.12), python3-pyqt6 (>= 6.4), libqt6svg6, qt6-translations-l10n, pkexec, ca-certificates\n"
             "Recommends: gnupg, xterm\n"
+            "Suggests: x11-utils\n"
             f"Installed-Size: {(size + 1023) // 1024}\n"
             "Description: Desktop assistant for building official Linux kernels\n"
             " Checks kernel.org, uses existing kernel configurations, creates\n"

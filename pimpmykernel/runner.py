@@ -18,6 +18,12 @@ from typing import Callable
 from .i18n import language, tr
 from .models import Cancelled, KernelError
 
+# Untranslated tool output in every build step. The kernel Makefile unexports
+# LC_ALL, so LANG must carry the locale into its recipes: builddeb parses
+# "Build ID:" from readelf. A translated "Build-ID:" sent every module of the
+# -dbg package to /usr/lib/debug/.build-id/.debug, which collides between kernels.
+BUILD_LOCALE = "C.UTF-8"
+
 
 class CommandRunner:
     def __init__(self, cancel: threading.Event, log: Callable[[str], None], *,
@@ -31,23 +37,26 @@ class CommandRunner:
         env = dict(os.environ)
         # A desktop session must not silently redirect kbuild to another tree/toolchain.
         for name in tuple(env):
-            if name.startswith("KCONFIG_") or name in {
+            # LC_* and LANGUAGE would otherwise override LANG inside the kernel recipes.
+            if name.startswith(("KCONFIG_", "LC_")) or name in {
                 "MAKEFLAGS", "MFLAGS", "MAKELEVEL", "KBUILD_OUTPUT", "KBUILD_SRC",
                 "ARCH", "CROSS_COMPILE", "LOCALVERSION", "CC", "HOSTCC", "CXX",
                 "LD", "LLVM", "LLVM_IAS", "KDEB_SOURCENAME", "KDEB_PKGVERSION",
                 "INSTALL_PATH", "INSTALL_MOD_PATH", "DEB_BUILD_OPTIONS", "DEB_BUILD_PROFILES",
+                "LANGUAGE",
             }:
                 env.pop(name, None)
-        env.update(LC_ALL="C", PYTHONUNBUFFERED="1")
+        env.update(LANG=BUILD_LOCALE, LC_ALL=BUILD_LOCALE, PYTHONUNBUFFERED="1")
         if self.temp_dir is not None:
             # Keep compiler/packaging helper files inside the job that can be removed.
             env.update(TMPDIR=str(self.temp_dir), TMP=str(self.temp_dir), TEMP=str(self.temp_dir))
         return env
 
     def run(self, args: list[str], cwd: Path | None = None, *,
-            defaults: bool = False, check: bool = True,
+            defaults: bool = False, check: bool = True, accept: tuple[int, ...] = (),
             timeout: float | None = None, echo: bool = True,
             capture_lines: int | None = 1200, log_output: bool = True) -> tuple[int, str]:
+        """Run without a shell; ``accept`` lists further exit codes that are no error."""
         if self.cancel.is_set():
             raise Cancelled(tr("Vorgang abgebrochen."))
         if echo:
@@ -114,7 +123,7 @@ class CommandRunner:
             captured = "\n".join(output)
             if interrupted:
                 raise interrupted
-            if check and code:
+            if check and code and code not in accept:
                 tail = "\n".join(list(output)[-12:])
                 raise KernelError(tr('{name} wurde mit Fehler {code} beendet.\n{tail}', name=Path(args[0]).name, code=code, tail=tail))
             return code, captured

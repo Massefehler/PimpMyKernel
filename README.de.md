@@ -17,7 +17,7 @@ Das fertige App-Paket gibt es unter
 Die `.deb` herunterladen und im Downloadordner installieren:
 
 ```bash
-sudo apt install ./pimpmykernel_0.2.0_all.deb
+sudo apt install ./pimpmykernel_0.2.4_all.deb
 ```
 
 Danach **PimpMyKernel** im Anwendungsmenü öffnen oder `pimpmykernel` ausführen.
@@ -32,14 +32,13 @@ Für jede neue Version das App-Paket wieder erstellen:
 
 ```bash
 ./build-deb.sh
+sudo apt install ./dist/pimpmykernel_0.2.4_all.deb
 ```
 
 Das Skript verwendet nur Python und `dpkg-deb`, benötigt keine Root-Rechte und
 schreibt nach `dist/`. Für einen anderen Zielordner:
 `./build-deb.sh --output /pfad/zum/ordner`. `SOURCE_DATE_EPOCH` kann für
 reproduzierbare Paket-Metadaten gesetzt werden.
-Ein selbst erstelltes App-Paket wird mit
-`sudo apt install ./dist/pimpmykernel_0.2.0_all.deb` installiert.
 
 ## Systemsprache und manuelle Sprachauswahl
 
@@ -65,9 +64,12 @@ Kernel-Installation, Deinstallation und menuconfig werden übersetzt. Zahlen
 und Datumsangaben folgen dem Systemformat. Qt-eigene Schaltflächen und
 Dateidialoge nutzen `qt6-translations-l10n`, das als Paketabhängigkeit
 mitinstalliert wird. Externe Ausgaben von make, APT und GPG bleiben für
-zuverlässiges Auslesen im bisherigen C-Format; die Anwendung übersetzt ihre
-eigenen Hinweise. Administrator- und Terminal-Helfer übernehmen diese Sprache
-ausdrücklich, auch wenn ihre Ausführungsumgebung bereinigt wird.
+zuverlässiges Auslesen unübersetzt (Locale `C.UTF-8`); die Anwendung übersetzt
+ihre eigenen Hinweise. Administrator- und Terminal-Helfer übernehmen die
+Oberflächensprache ausdrücklich, auch wenn ihre Ausführungsumgebung bereinigt
+wird. Der Kernel-Build erhält die Locale zusätzlich über `LANG`, weil das
+Kernel-Makefile `LC_ALL` verwirft: `make bindeb-pkg` liest die Build-IDs der
+Module aus der `readelf`-Ausgabe und braucht sie unübersetzt.
 
 Für weitere Sprachen ist die Übersetzung getrennt vom Anwendungscode:
 `pimpmykernel/assets/i18n/en.json` und `es.json` bilden die deutschen Originaltexte
@@ -82,15 +84,19 @@ neu gebauten `.deb` ausgeliefert.
 ## Ablauf in der Oberfläche
 
 1. **Kernel auswählen:** Die aktuelle Liste kommt live aus
-   [releases.json](https://www.kernel.org/releases.json). Stable ist vorausgewählt;
-   gepflegte LTS-Versionen stehen ebenfalls zur Verfügung. RCs können angezeigt
+   [releases.json](https://www.kernel.org/releases.json). Standardmäßig wird
+   Stable vorausgewählt. Unter **Bevorzugte Reihe** lässt sich eine gepflegte
+   LTS-Reihe speichern. Beim nächsten Start zeigt die Karte das neueste
+   signierte Release dieser Reihe und vergleicht es mit dem aktiven Kernel.
+   Endet die Pflege der Reihe, bleibt die Präferenz gespeichert und die
+   Release-Liste steht für eine neue Auswahl bereit. RCs können angezeigt
    werden, sind ohne offizielle Release-Signatur aber nicht baubar. Über
    **Ältere Versionen laden** wird das offizielle Archiv aller Kernelreihen ab
    Linux 4.x ergänzt. Damit lassen sich auch frühere Versionen wie **7.2.8**
    oder **7.2.3** wieder auswählen, bauen und anschließend installieren.
    **Kernelreihe** und **Versionssuche** lassen sich kombinieren, etwa Linux 6.x
-   und `6.1.`. Die Liste ist nach Version absteigend sortiert; das aktuelle
-   Stable-Release bleibt vorausgewählt. Aktuelle Releases und Archiv werden
+   und `6.1.`. Die Liste ist nach Version absteigend sortiert.
+   Aktuelle Releases und Archiv werden
    ohne doppelte Einträge zusammengeführt. Das Archiv lässt sich bei Bedarf
    aktualisieren; die aktuelle Release-Abfrage erhält bereits geladene ältere
    Versionen und die Auswahl. Es werden nur Quellarchive mit zugehöriger
@@ -99,13 +105,18 @@ neu gebauten `.deb` ausgeliefert.
    Hinweis. Zusätze wie `-pmk` und die Distributions-ABI werden beim Vergleich
    der zugrunde liegenden Kernel-Version berücksichtigt.
 2. **Build vorbereiten:** Die nach Version neueste `/boot/config-*` wird
-   vorausgewählt. Eine andere vorhandene Konfiguration kann gewählt werden.
-   Die aktive Kernel-Konfiguration ist in der Liste markiert.
-3. **Jobs wählen:** Getrennte Auswahl für `make` und `make bindeb-pkg`.
-   Angeboten werden unter anderem `-j8`, `-j10`, `-j12`, `-j16`, sofern die
-   CPU-Affinität des Prozesses genug Threads zulässt, sowie kleinere Werte.
-4. **Ausgabeordner wählen und starten:** Der Assistent prüft Werkzeuge und
-   freien Speicher, lädt das offizielle `.tar.xz` und die `.tar.sign`, entpackt
+   vorausgewählt; eine andere vorhandene Konfiguration ist wählbar. Die aktive
+   Kernel-Konfiguration ist in der Liste markiert. Auf derselben Karte stehen
+   der Exportordner und der freie Speicher im Arbeitsbereich und im
+   Exportordner. Bei knappem Platz erscheint ein Hinweis. Die genaue
+   Paketgröße wird nach dem Build vor dem Export geprüft.
+3. **Parallele Jobs wählen:** Die Jobs für `make` und `make bindeb-pkg` lassen
+   sich getrennt einstellen; der empfohlene Wert ist markiert. Werte wie `-j8`,
+   `-j10`, `-j12` und `-j16` stehen zur Verfügung, wenn die CPU-Affinität genug
+   Threads zulässt. Unter **Erweiterte Optionen** liegen Aufräumen,
+   Debugsymbole, Zertifikatpfade und menuconfig.
+4. **Starten:** Nach **Kernel bauen** prüft der Assistent die Werkzeuge, lädt
+   das offizielle `.tar.xz` und die `.tar.sign`, entpackt
    das Tar-Archiv und prüft dessen OpenPGP-Signatur **vor** jeder Ausführung
    aus dem Quellbaum. Nur hinterlegte Herausgeber werden akzeptiert. Ein eigener
    Downloadbalken zeigt Prozent und übertragene MiB. Erst nach einem erfolgreich
@@ -114,7 +125,7 @@ neu gebauten `.deb` ausgeliefert.
    nur die übertragene Datenmenge angezeigt.
 5. **Konfiguration:** Die ausgewählte Datei wird als `.config` kopiert.
    `make oldconfig` erhält leere Antworten für die Kernel-Standardwerte neuer
-   Optionen. Sichtbare Build-Optionen werden danach angewendet;
+   Optionen. Die gewählten Build-Optionen werden danach angewendet und
    `make olddefconfig` löst ihre Abhängigkeiten auf. Auf Wunsch folgt für
    erfahrene Nutzer `make menuconfig` mit anschließender Änderungsprüfung.
 6. **Build:** `make -jN LOCALVERSION=-pmk`, danach
@@ -126,19 +137,53 @@ neu gebauten `.deb` ausgeliefert.
 8. **Aufräumen:** Bei aktivierter Option werden das Archiv und ausschließlich
    der eigene markierte Build-Job gelöscht. Erst nach geprüftem Export.
 9. **Installation:** Paketliste prüfen und „Kernel installieren“ wählen. APT
-   installiert die lokalen Pakete über `pkexec`. Bisherige Kernel werden nicht
+   installiert die lokalen Pakete über `pkexec`. Debugsymbole (`-dbg`) folgen
+   in einem eigenen APT-Schritt, nachdem der Kernel eingerichtet ist; scheitert
+   nur dieser Schritt, bleibt der Kernel vollständig installiert und die
+   Anwendung zeigt einen Hinweis. Bisherige Kernel werden nicht
    entfernt. Einen Neustart führt die Anwendung nicht selbst aus. **Alle
    exportierten Kernel-.deb-Dateien bleiben auch nach der Installation im
    gewählten Exportordner erhalten.** Das Aufräumen betrifft nur den eigenen
    Build-Arbeitsordner, niemals diese Exporte oder gespeicherte Protokolle.
 
+## Build-Verlauf und Darstellung
+
+Der **Build-Verlauf** zeigt exportierte, fehlgeschlagene und abgebrochene
+Builds auch nach einem Neustart. Von dort lassen sich der Dateiordner, das
+Build-Protokoll und die Konfigurationsänderungen öffnen. Vorhandene Exporte
+in der Standardablage oder im zuletzt gespeicherten Exportordner erkennt die
+App anhand der `manifest.json`. Über **Exporte einlesen …** lassen sich
+weitere Ablagen hinzufügen. Verlaufsdaten werden lokal unter
+`${XDG_STATE_HOME:-~/.local/state}/pimpmykernel/history/` gespeichert.
+
+Die Glasoptik ist standardmäßig aktiv: Das Fenster und seine Karten sind
+durchscheinend und zeigen, was tatsächlich dahinter liegt. Unter
+**Systemcheck → Darstellung** lässt sich der Glaseffekt sofort ein- oder
+ausschalten und die Transparenz des Fensters von 0 bis 90 % einstellen. Das
+Ergebnis hängt von der Desktop-Sitzung ab:
+
+- **X11 mit Compositor unter GNOME, Budgie, Cinnamon oder MATE:** Der Desktop
+  scheint durch das Fenster und seine Karten. Die App liest das Hintergrundbild
+  aus den Desktop-Einstellungen und legt es weichgezeichnet in den
+  Fensterhintergrund. Die Karten sind getöntes Glas über dem, was wirklich
+  hinter dem Fenster liegt, auch über einem anderen Fenster. Andere Fenster
+  werden nicht weichgezeichnet, weil diese Desktops Anwendungen keine
+  Blur-Schnittstelle anbieten.
+- **KDE Plasma unter X11:** KWin zeichnet alles hinter dem Fenster weich. Dafür
+  wird `xprop` aus dem vorgeschlagenen Paket `x11-utils` benötigt.
+- **Wayland und andere Desktops:** Das Fenster ist durchscheinend, ohne
+  weichgezeichnetes Hintergrundbild.
+- **Ohne Compositor:** Das Fenster bleibt deckend und zeigt das
+  weichgezeichnete Hintergrundbild.
+
+Ausgeschaltet nutzt die App die klassische, deckende Darstellung.
+
 ## Optionale manuelle Kernel-Konfiguration
 
-Unter **Build vorbereiten → Für Linux-Profis und Enthusiasten** kann
+Unter **Build vorbereiten → Erweiterte Optionen** kann
 **Vor dem Kompilieren make menuconfig öffnen** eingeschaltet werden. Die
-Funktion ist bei jedem App-Start ausgeschaltet. Der sichtbare Hinweis erklärt:
-Man sollte wissen, welche Optionen man ändert. Fehlerhafte Einstellungen können
-Treiber entfernen oder dazu führen, dass der Kernel nicht startet.
+Funktion ist bei jedem App-Start ausgeschaltet. Fehlerhafte Einstellungen
+können Treiber entfernen oder dazu führen, dass der Kernel nicht startet.
 
 Nach Download, Signaturprüfung und Übernahme der vorhandenen Konfiguration
 öffnet sich `make menuconfig` in einem eigenen **xterm**-Terminal. xterm wird
@@ -205,9 +250,9 @@ Build-Protokolle bleiben auch nach der Deinstallation erhalten.
 
 ## Build-Optionen und Voraussetzungen
 
-- **Debugsymbole/BTF weglassen** ist vorausgewählt und spart erheblich Zeit,
+- **Debugsymbole und BTF weglassen** ist vorausgewählt und spart erheblich Zeit,
   Speicher und Paketgröße. Für BTF-basiertes eBPF/Tracing diese Option abwählen.
-- **Fehlende Zertifikatpfade automatisch bereinigen · Ubuntu/Canonical** ist
+- **Fehlende Zertifikatpfade bereinigen** ist
   vorausgewählt. Bei der ersten Übernahme einer Ubuntu-Konfiguration werden
   fehlende Einträge wie `debian/canonical-certs.pem` und
   `debian/canonical-revoked-certs.pem` in `CONFIG_SYSTEM_TRUSTED_KEYS` und
@@ -285,7 +330,7 @@ Anwendungsmenü-Eintrag an. Bei Installation des `.deb` ist das nicht nötig.
 ./start.sh --list-releases
 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 ./build-deb.sh
-dpkg-deb --info dist/pimpmykernel_0.2.0_all.deb
+dpkg-deb --info dist/pimpmykernel_0.2.4_all.deb
 ```
 
 Die Tests prüfen den vollständigen Ablauf mit einem lokalen Test-Kernel und
@@ -307,6 +352,16 @@ Die Sprachtests prüfen Deutsch, Englisch und Spanisch auf vollständige
 Übersetzungen, unveränderte Platzhalter, automatische Spracherkennung und
 gespeicherte Auswahl nach einem Neustart. Sie prüfen auch die übersetzten
 Kernel-Schutzmeldungen, Standarddialoge und Terminal-Hinweise.
+
+Die Build- und Installationstests prüfen außerdem, dass die unübersetzte
+Build-Umgebung auch die Rezepte eines Makefiles erreicht, das wie der Kernel
+`LC_ALL` verwirft, einschließlich der Build-ID-Auswertung von `builddeb`. APT
+muss den Kernel vor den Debugsymbolen einrichten; ein Fehler nur bei den
+Debugsymbolen darf den Kernel nicht blockieren. Weitere Tests decken den
+Build-Verlauf mit eingelesenen Exporten, die Speicherprüfung je Ablage, die
+gespeicherte LTS-Reihe und die Glasoptik in allen Darstellungsarten ab: Die
+eingestellte Transparenz entspricht dem durchscheinenden Anteil, und
+Glasflächen zeigen nie mehr vom Hintergrundbild als der Fensterhintergrund.
 
 Die Paketierungstests bauen und entpacken das echte App-`.deb` und führen dessen
 Installations- und Entfernungsskripte in einem temporären Verzeichnis aus. Sie

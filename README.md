@@ -18,7 +18,7 @@ Download the application package from
 and run this command in the download directory:
 
 ```bash
-sudo apt install ./pimpmykernel_0.2.0_all.deb
+sudo apt install ./pimpmykernel_0.2.4_all.deb
 ```
 
 Open **PimpMyKernel** from the application menu or run `pimpmykernel`.
@@ -33,7 +33,7 @@ To build the application package from source:
 
 ```bash
 ./build-deb.sh
-sudo apt install ./dist/pimpmykernel_0.2.0_all.deb
+sudo apt install ./dist/pimpmykernel_0.2.4_all.deb
 ```
 
 The packaging script uses Python and `dpkg-deb`, requires no root privileges
@@ -61,9 +61,12 @@ Status messages, tooltips, help, errors and the dialogs for kernel installation,
 removal and menuconfig are translated. Numbers and dates follow the system
 format. Native Qt buttons and file dialogs use `qt6-translations-l10n`, which
 is installed as a package dependency. External make, APT and GPG output stays
-in the C locale for reliable parsing; application messages are translated.
-Administrator and terminal helpers explicitly receive the application language,
-even when their execution environment is cleaned.
+untranslated (`C.UTF-8` locale) for reliable parsing; application messages are
+translated. Administrator and terminal helpers explicitly receive the
+application language, even when their execution environment is cleaned. The
+kernel build receives the locale through `LANG` as well, because the kernel
+Makefile drops `LC_ALL`: `make bindeb-pkg` reads the module build IDs from
+`readelf` output and needs it untranslated.
 
 Translation catalogs are separate from the application code:
 `pimpmykernel/assets/i18n/en.json` and `es.json` map German source messages to
@@ -78,27 +81,35 @@ changes are always delivered with a newly built `.deb` package.
 
 1. **Select a kernel:** The current release list is fetched live from
    [releases.json](https://www.kernel.org/releases.json). Stable is selected
-   by default; maintained LTS releases are also available. RCs can be displayed,
+   by default. Use **Preferred series** to save a maintained LTS series.
+   On startup the card shows the latest signed release in that series and
+   compares it with the running kernel. When a series reaches end of life,
+   the preference remains saved and you can choose another release from the
+   list. RCs can be displayed,
    but cannot be built without an official release signature. **Load older
    versions** adds the official archive for all kernel series from Linux 4.x
    onward, including earlier releases such as **7.2.8** and **7.2.3**.
    Combine the **Kernel series** and **Version search** filters, for example
-   Linux 6.x and `6.1.`. Versions are sorted in descending order, with the
-   current stable release selected by default. Current and archived releases
+   Linux 6.x and `6.1.`. Versions are sorted in descending order.
+   Current and archived releases
    are merged without duplicates. Refreshing the release list preserves loaded
    archive versions and the selection. Only source archives with a matching
    release signature are offered for building. If the system is already running
    the latest stable kernel, a notice is displayed. The comparison accounts
    for suffixes such as `-pmk` and distribution ABI additions.
 2. **Prepare the build:** The newest `/boot/config-*` by version is selected
-   by default. Another existing configuration can be chosen. The running
-   kernel's configuration is marked in the list.
+   by default. Another existing configuration can be chosen; the running
+   kernel's configuration is marked in the list. The same card shows the export
+   folder and the free space in the workspace and export folder, with a warning
+   when space is low. The exact package size is checked after the build,
+   before exporting.
 3. **Choose parallel jobs:** Set separate job counts for `make` and
-   `make bindeb-pkg`. Available values include `-j8`, `-j10`, `-j12` and `-j16`
-   when the process's CPU affinity allows enough threads, along with smaller
-   values.
-4. **Choose an export directory and start:** The assistant checks tools and
-   free space, downloads the official `.tar.xz` and `.tar.sign`, extracts the
+   `make bindeb-pkg`; the recommended value is marked. Values such as `-j8`,
+   `-j10`, `-j12` and `-j16` are available when the process's CPU affinity
+   allows enough threads. **Advanced options** contain cleanup, debug symbols,
+   certificate paths and menuconfig.
+4. **Start:** After **Build kernel**, the assistant checks the tools, downloads
+   the official `.tar.xz` and `.tar.sign`, extracts the
    archive and verifies its OpenPGP signature **before** executing anything
    from the source tree. Only trusted release publishers are accepted. A
    download bar shows the percentage and transferred MiB. It reaches **100%**
@@ -106,7 +117,7 @@ changes are always delivered with a newly built `.deb` package.
    later build stages. If the total size is unknown, the transferred amount
    is shown initially.
 5. **Configure:** The selected file is copied to `.config`. `make oldconfig`
-   receives empty answers to accept kernel defaults for new options. The visible
+   receives empty answers to accept kernel defaults for new options. The chosen
    build options are then applied and `make olddefconfig` resolves dependencies.
    Experienced users can optionally run `make menuconfig` and review their
    changes before compilation.
@@ -119,18 +130,49 @@ changes are always delivered with a newly built `.deb` package.
 8. **Clean up:** When enabled, the archive and only the application's own
    marked build job are deleted, after the export has been verified.
 9. **Install:** Review the package list and choose **Install kernel**. APT
-   installs the local packages through `pkexec`. Previous kernels remain
+   installs the local packages through `pkexec`. Debug symbols (`-dbg`) follow
+   in a separate APT step after the kernel has been set up; if only that step
+   fails, the kernel stays fully installed and the application shows a notice.
+   Previous kernels remain
    installed. The application does not restart the system automatically.
    **Exported kernel `.deb` files remain in the chosen export directory after
    installation.** Cleanup applies only to the build working directory and
    preserves exports and saved logs.
 
+## Build history and appearance
+
+**Build history** records exported, failed and cancelled builds across
+restarts. Open a package folder, view a build log or inspect configuration
+changes from the history. The app detects previous exports in the default or
+last saved location using their `manifest.json`. Use **Import exports …** to
+add other locations. Build history is stored locally in
+`${XDG_STATE_HOME:-~/.local/state}/pimpmykernel/history/`.
+
+The glass appearance is active by default: the window and its cards are
+translucent and show what actually lies behind them. **System check → Appearance**
+switches the glass effect on or off immediately and sets the window
+transparency from 0 to 90 %. The result depends on the desktop session:
+
+- **X11 with a compositor on GNOME, Budgie, Cinnamon or MATE:** the desktop
+  shows through the window and its cards. The app reads the wallpaper from the
+  desktop settings and adds it, blurred, to the window background. The cards
+  are tinted glass over whatever really lies behind the window, including
+  another window. Other windows are not blurred, because these desktops offer
+  no blur interface to applications.
+- **KDE Plasma on X11:** KWin blurs everything behind the window. This needs
+  `xprop` from the suggested `x11-utils` package.
+- **Wayland and other desktops:** the window is translucent, without
+  wallpaper blur.
+- **Without a compositor:** the window stays opaque and shows the blurred
+  wallpaper.
+
+When switched off, the app uses the classic opaque appearance.
+
 ## Optional manual kernel configuration
 
-Under **Prepare build → For Linux professionals and enthusiasts**, enable
+Under **Prepare build → Advanced options**, enable
 **Open make menuconfig before compiling**. This option is disabled at each
-application start. The interface explains that users should understand the
-options they change: an incorrect configuration can remove drivers or prevent
+application start. An incorrect configuration can remove drivers or prevent
 the kernel from booting.
 
 After downloading, verifying the signature and preparing the existing
@@ -193,9 +235,9 @@ available after uninstallation.
 
 ## Build options and requirements
 
-- **Omit debug symbols/BTF** is enabled by default to reduce build time,
+- **Omit debug symbols and BTF** is enabled by default to reduce build time,
   storage use and package size. Disable it for BTF-based eBPF/tracing.
-- **Automatically clear missing certificate paths · Ubuntu/Canonical** is
+- **Clear missing certificate paths** is
   enabled by default. Missing entries such as `debian/canonical-certs.pem` and
   `debian/canonical-revoked-certs.pem` in `CONFIG_SYSTEM_TRUSTED_KEYS` and
   `CONFIG_SYSTEM_REVOCATION_KEYS` are cleared in the copied configuration.
@@ -271,7 +313,7 @@ checkout. This is unnecessary when installing the `.deb` package.
 ./start.sh --list-releases
 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 ./build-deb.sh
-dpkg-deb --info dist/pimpmykernel_0.2.0_all.deb
+dpkg-deb --info dist/pimpmykernel_0.2.4_all.deb
 ```
 
 Tests cover the complete workflow with a local test kernel and small real
@@ -290,6 +332,16 @@ Language tests check complete German, English and Spanish messages, unchanged
 placeholders, automatic detection and saved choices after restarting. They
 also cover translated kernel-protection messages, standard dialogs and
 terminal notices.
+
+Build and installation tests also verify that the untranslated build
+environment reaches the recipes of a Makefile that drops `LC_ALL` like the
+kernel does, including the build ID parsing of `builddeb`. APT must set up the
+kernel before the debug symbols, and a failure limited to the debug symbols
+must not block the kernel. Further tests cover the build history with imported
+exports, the space check for each location, the saved LTS series and the glass
+appearance in every mode: the chosen transparency equals the share that shows
+through, and glass panels never show more of the wallpaper than the window
+background.
 
 Packaging tests build and extract the real application `.deb` and run its
 installation and removal scripts in a temporary directory. They reproduce an

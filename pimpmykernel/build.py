@@ -12,18 +12,21 @@ import shutil
 import tarfile
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Callable
 from uuid import uuid4
 
+from .history import HistoryEntry, save_entry
 from .i18n import tr
+from .kernel_packages import DEBUG_SYMBOLS_FAILED
 from .models import (BuildOptions, Cancelled, KernelError, SystemInfo, cache_home,
                      missing_dependencies, secure_boot_state, state_home)
 from .menuconfig import menuconfig_terminal, run_menuconfig
 from .network import Network
 from .runner import CommandRunner, privileged_command
+from .storage import EXPORT_OVERHEAD, GIB, workspace_minimum
 
 # Pinned primary fingerprints, published at https://www.kernel.org/signature.html.
 
@@ -163,21 +166,28 @@ class BuildEngine:
         output = self.options.output.resolve()
         if output == root or root in output.parents:
             raise KernelError(tr("Das Ausgabeverzeichnis muss außerhalb der temporären Build-Jobs liegen."))
-        required = (10 if self.options.skip_debug else 25) * 1024**3
+        required = workspace_minimum(self.options.skip_debug)
         if shutil.disk_usage(root).free < required:
-            raise KernelError(tr('Im Arbeitsbereich fehlen freie {value} GiB für den Build.', value=required // 1024 ** 3))
+            raise KernelError(tr('Der Build benötigt mindestens {value} GiB freien Platz im Arbeitsbereich.', value=required // GIB))
+        if shutil.disk_usage(output).free <= EXPORT_OVERHEAD:
+            raise KernelError(tr("Im Exportordner ist zu wenig Platz für Pakete."))
         # Check write access before a long build, including read-only mounted paths.
         for directory in (root, output):
             with tempfile.TemporaryFile(dir=directory) as probe:
                 probe.write(b"PimpMyKernel")
 
     def run(self) -> BuildResult:
+        entry = None
         try:
-            logs = state_home() / "logs"
+            state = state_home()
+            logs = state / "logs"
             logs.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:6]
+            started = datetime.now(timezone.utc)
+            stamp = started.astimezone().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:12]
             self.log_path = logs / f"build-{stamp}.log"
             self.log_stream = self.log_path.open("x", encoding="utf-8", buffering=1)
+            entry = HistoryEntry(self.options.release.version + "-pmk", started, "pending", self.log_path)
+            self.save_history(state, entry)
             self.log(f"PimpMyKernel · {self.options.release.version} · {datetime.now().isoformat(timespec='seconds')}")
             self.stage(0, tr("System prüfen"), tr("Werkzeuge, Konfiguration und Speicherplatz prüfen"))
             self.preflight()
@@ -210,6 +220,8 @@ class BuildEngine:
             self.check_cancel()
             self.stage(7, tr("Pakete speichern"), tr("Pakete, Prüfsummen und Konfiguration exportieren"))
             directory, packages = self.export(tree, signer, stamp)
+            entry = replace(entry, outcome="exported", directory=directory)
+            self.save_history(state, entry)
             self.log(tr('Pakete erfolgreich gespeichert: {directory}', directory=directory))
             warning = ""
             workspace = self.workspace
@@ -232,6 +244,9 @@ class BuildEngine:
             return BuildResult(self.options.release.version + "-pmk", directory,
                                tuple(packages), self.log_path, workspace, signer, warning)
         except Exception as exc:
+            if entry is not None and entry.outcome == "pending":
+                outcome = "cancelled" if isinstance(exc, Cancelled) else "failed"
+                self.save_history(state, replace(entry, outcome=outcome))
             self.log(str(exc))
             if self.workspace:
                 self.log(tr('Arbeitsordner zur Prüfung erhalten: {workspace}', workspace=self.workspace))
@@ -240,6 +255,12 @@ class BuildEngine:
             if self.log_stream:
                 self.log_stream.close()
                 self.log_stream = None
+
+    def save_history(self, state: Path, entry: HistoryEntry) -> None:
+        try:
+            save_entry(state, entry)
+        except OSError as exc:
+            self.on_log(tr("Fehler beim Speichern des Build-Verlaufs ({error})", error=exc))
 
     def verify_archive(self, archive: Path) -> tuple[Path, str]:
         signature = archive.with_name(archive.name.removesuffix(".xz") + ".sign")
@@ -387,7 +408,7 @@ class BuildEngine:
                              "sha256": sha256(package, self.cancel), "bytes": package.stat().st_size})
         if not has_image:
             raise KernelError(tr("Der Build enthält kein installierbares Kernel-Image."))
-        needed = sum(item["bytes"] for item in metadata) + 16 * 1024**2
+        needed = sum(item["bytes"] for item in metadata) + EXPORT_OVERHEAD
         if shutil.disk_usage(self.options.output).free < needed:
             raise KernelError(tr("Das Ausgabeverzeichnis hat zu wenig freien Platz für die Pakete."))
         destination = self.options.output / f"linux-{self.options.release.version}-pmk-{stamp}"
@@ -431,7 +452,8 @@ class BuildEngine:
         return destination, [destination / package.name for package in candidates]
 
 
-def install_packages(result: BuildResult, runner: CommandRunner) -> None:
+def install_packages(result: BuildResult, runner: CommandRunner) -> str:
+    """Install the exported packages; returns a warning if only the debug symbols failed."""
     if secure_boot_state() == "on":
         raise KernelError(tr("Secure Boot ist aktiv. Dieser selbst gebaute Kernel muss vor der Installation signiert werden."))
     try:
@@ -443,4 +465,9 @@ def install_packages(result: BuildResult, runner: CommandRunner) -> None:
         if (package.parent != result.directory or package.is_symlink() or not package.is_file()
                 or recorded.get(package.name) != sha256(package)):
             raise KernelError(tr('Paket fehlt oder wurde verändert: {name}', name=package.name))
-    runner.run(privileged_command("install", *[str(path) for path in result.packages]))
+    code, _ = runner.run(privileged_command("install", *[str(path) for path in result.packages]),
+                         accept=(DEBUG_SYMBOLS_FAILED,))
+    if code == DEBUG_SYMBOLS_FAILED:
+        return tr("Nur die Debugsymbole konnten nicht installiert werden. Der Kernel ist vollständig "
+                  "eingerichtet und benötigt sie nicht. Details stehen im Protokoll.")
+    return ""

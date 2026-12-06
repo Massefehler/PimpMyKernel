@@ -17,6 +17,7 @@ from pathlib import Path
 # i18n and kernel_packages are pure standard-library modules without Qt.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from pimpmykernel.i18n import SUPPORTED_LANGUAGES, configure_language, language, tr
+from pimpmykernel.kernel_packages import DEBUG_SYMBOLS_FAILED
 
 PACKAGES = (
     "build-essential", "bc", "bison", "flex", "libssl-dev", "libelf-dev",
@@ -38,10 +39,12 @@ def read_config(path_string: str) -> bytes:
         return stream.read(4 * 1024 * 1024 + 1)
 
 
-def validate_packages(arguments: list[str]) -> list[str]:
+def validate_packages(arguments: list[str]) -> tuple[list[str], list[str]]:
+    """Check the selection and split it into kernel packages and debug symbols (-dbg)."""
     if not arguments or len(arguments) > 50:
         raise ValueError(tr("Keine gültige Paketliste angegeben."))
-    paths = []
+    kernel: list[str] = []
+    debug: list[str] = []
     has_image = False
     for argument in arguments:
         path = Path(argument)
@@ -52,11 +55,29 @@ def validate_packages(arguments: list[str]) -> list[str]:
         package = result.stdout.strip()
         if not re.fullmatch(r"linux-(?:image|headers|libc-dev)[a-z0-9+.-]*", package):
             raise ValueError(tr('Kein unterstütztes Kernel-Paket: {package}', package=package))
-        has_image = has_image or package.startswith("linux-image-") and not package.endswith("-dbg")
-        paths.append(str(path))
+        if package.endswith("-dbg"):
+            debug.append(str(path))
+        else:
+            has_image = has_image or package.startswith("linux-image-")
+            kernel.append(str(path))
     if not has_image:
         raise ValueError(tr("Die Auswahl enthält kein Kernel-Image."))
-    return paths
+    return kernel, debug
+
+
+def install(arguments: list[str]) -> int:
+    kernel, debug = validate_packages(arguments)
+    # Configure the kernel on its own first: a failure in the optional debug
+    # symbols, such as a file conflict, must not leave it merely unpacked.
+    code = subprocess.call(["/usr/bin/apt-get", "install", "--yes", "--", *kernel])
+    if code or not debug:
+        return code
+    print("PimpMyKernel: " + tr("Kernel eingerichtet. Debugsymbole werden separat installiert."), flush=True)
+    if subprocess.call(["/usr/bin/apt-get", "install", "--yes", "--", *debug]):
+        print("PimpMyKernel: " + tr("Die Debugsymbole konnten nicht installiert werden. "
+                                    "Der Kernel ist davon nicht betroffen."), file=sys.stderr, flush=True)
+        return DEBUG_SYMBOLS_FAILED
+    return 0
 
 
 def main() -> int:
@@ -84,8 +105,7 @@ def main() -> int:
         subprocess.run(["/usr/bin/apt-get", "update"], check=True)
         return subprocess.call(["/usr/bin/apt-get", "install", "--yes", "--", *PACKAGES])
     if action == "install":
-        paths = validate_packages(arguments)
-        return subprocess.call(["/usr/bin/apt-get", "install", "--yes", "--", *paths])
+        return install(arguments)
     if action == "remove":
         from pimpmykernel.kernel_packages import simulate_removal, validate_removal_packages
         plan = validate_removal_packages(arguments)

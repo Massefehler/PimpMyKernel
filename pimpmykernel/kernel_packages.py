@@ -22,6 +22,9 @@ PACKAGE_RE = re.compile(
     r"(?P<release>\d+\.\d+\.\d+(?:[+-][a-z0-9][a-z0-9.+-]*)?)$"
 )
 QUERY_FORMAT = "${binary:Package}\t${db:Status-Status}\t${Version}\t${Installed-Size}\n"
+# Root-helper exit status: kernel packages are configured, only the separately
+# installed debug symbols failed. apt-get exits with 0 or 100, pkexec with 126/127.
+DEBUG_SYMBOLS_FAILED = 3
 
 
 @dataclass(frozen=True)

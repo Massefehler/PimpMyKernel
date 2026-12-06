@@ -19,7 +19,7 @@ from pimpmykernel import i18n
 from pimpmykernel.gui import ConfigReviewDialog, MainWindow, RemoveKernelsDialog, format_number
 from pimpmykernel.kernel_packages import create_removal_plan
 from pimpmykernel.models import KernelError
-from pimpmykernel.runner import CommandRunner, privileged_command
+from pimpmykernel.runner import BUILD_LOCALE, CommandRunner, privileged_command
 import test_gui as gui_fixture
 import test_kernel_packages as package_fixture
 import test_menuconfig as menu_fixture
@@ -215,7 +215,8 @@ class TranslationTests(unittest.TestCase):
             terminal_log = (fixture.root / "menuconfig/terminal.log").read_text()
             self.assertIn(instruction, terminal_log)
             self.assertIn(review, terminal_log)
-            self.assertEqual(fixture.runner.environment()["LC_ALL"], "C")
+            environment = fixture.runner.environment()
+            self.assertEqual((environment["LC_ALL"], environment["LANG"]), (BUILD_LOCALE, BUILD_LOCALE))
 
 
 class EnglishGuiTests(unittest.TestCase):
@@ -248,15 +249,14 @@ class EnglishGuiTests(unittest.TestCase):
 
     def test_all_pages_and_expert_warning_are_english(self):
         expected = ["Your next kernel", "Everything for your build", "From source to kernel",
-                    "Your installed kernels", "Your system is the foundation"]
+                    "Your installed kernels", "Your system is the foundation", "Build history"]
         for index, title in enumerate(expected):
-            # Avoid a real worker when navigating to installed kernels.
-            with patch.object(self.window, "refresh_installed_kernels"):
+            with patch.object(self.window, "refresh_installed_kernels"), patch.object(self.window, "refresh_history"):
                 self.window.navigate(index)
             self.assertEqual(self.window.page_title.text(), title)
+        self.assertEqual(self.window.advanced_button.accessibleName(), "Advanced options")
         texts = [label.text() for label in self.window.findChildren(QLabel)]
-        self.assertIn("For Linux experts and enthusiasts", texts)
-        self.assertTrue(any("incorrect options can remove drivers" in text for text in texts))
+        self.assertTrue(any("Incorrect options can remove drivers" in text for text in texts))
         self.assertEqual(self.window.refresh_button.text(), "↻  Refresh")
         self.assertIn("Recommended", self.window.build_jobs.currentText())
 
@@ -335,14 +335,14 @@ class SpanishGuiTests(unittest.TestCase):
 
     def test_all_pages_and_expert_warning_are_spanish(self):
         titles = ["Tu próximo kernel", "Todo para tu compilación", "Del código fuente al kernel",
-                  "Tus kernels instalados", "Tu sistema es la base"]
+                  "Tus kernels instalados", "Tu sistema es la base", "Historial de compilación"]
         for index, title in enumerate(titles):
-            with patch.object(self.window, "refresh_installed_kernels"):
+            with patch.object(self.window, "refresh_installed_kernels"), patch.object(self.window, "refresh_history"):
                 self.window.navigate(index)
             self.assertEqual(self.window.page_title.text(), title)
+        self.assertEqual(self.window.advanced_button.accessibleName(), "Opciones avanzadas")
         texts = [label.text() for label in self.window.findChildren(QLabel)]
-        self.assertIn("Para expertos y entusiastas de Linux", texts)
-        self.assertTrue(any("las opciones incorrectas pueden eliminar controladores" in text for text in texts))
+        self.assertTrue(any("Una opción incorrecta puede eliminar controladores" in text for text in texts))
         self.assertEqual(self.window.refresh_button.text(), "↻  Actualizar")
         self.assertIn("Recomendado", self.window.build_jobs.currentText())
 

@@ -12,14 +12,18 @@ import unittest
 from support import GermanTestCase
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from pimpmykernel.build import (BuildEngine, BuildResult, cleanup_workspace, create_workspace,
                                install_packages, sha256)
+from pimpmykernel.history import load_history
+from pimpmykernel.kernel_packages import DEBUG_SYMBOLS_FAILED
 from pimpmykernel.models import BuildOptions, Cancelled, KernelError
 from pimpmykernel.privileged import PACKAGES, validate_packages
 from pimpmykernel.models import BUILD_PACKAGES
 from pimpmykernel.runner import CommandRunner
+from pimpmykernel.storage import EXPORT_OVERHEAD, GIB
 from test_models_network import release
 
 
@@ -169,10 +173,16 @@ class BuildIntegrationTests(GermanTestCase):
         self.assertTrue(any('"debian/canonical-revoked-certs.pem" → ""' in line for line in self.logs))
         self.assertIn("CONFIG_SYSTEM_TRUSTED_KEYS", (result.directory / "config-changes.diff").read_text())
         self.assertEqual((result.directory / "original.config").read_text(), self.config.read_text())
-        self.assertEqual(validate_packages([str(p) for p in result.packages]), [str(p) for p in result.packages])
+        paths = [str(p) for p in result.packages]
+        self.assertEqual(validate_packages(paths), (paths, []))
         self.assertTrue(any("make oldconfig" in line for line in self.logs))
         self.assertTrue(any("make -j1" in line for line in self.logs))
         self.assertTrue(any("make bindeb-pkg -j1" in line for line in self.logs))
+        entry, = load_history(self.root / "state", [self.output, result.directory])
+        self.assertEqual((entry.outcome, entry.directory, entry.log_path),
+                         ("exported", result.directory, result.log_path))
+        legacy, = load_history(self.root / "empty-state", [self.output])
+        self.assertEqual((legacy.directory, legacy.log_path), (result.directory, result.directory / "build.log"))
 
     def test_present_certificate_file_is_preserved(self):
         self.config.write_text(self.config.read_text().replace("debian/canonical-certs.pem", "certs/custom.pem"))
@@ -290,6 +300,21 @@ class BuildIntegrationTests(GermanTestCase):
         self.assertTrue(self.engine.workspace.exists())
         self.assertTrue(list((self.engine.workspace / "compile").glob("*.deb")))
         self.assertEqual(list(self.output.iterdir()), [])
+        entry, = load_history(self.root / "state", [self.output])
+        self.assertEqual((entry.outcome, entry.directory), ("failed", None))
+
+    def test_preflight_blocks_full_export_filesystem_before_downloading(self):
+        def free_space(path):
+            return SimpleNamespace(free=EXPORT_OVERHEAD if path == self.output else 40 * GIB)
+
+        self.engine.network.download = Mock()
+        with patch("pimpmykernel.build.shutil.disk_usage", side_effect=free_space):
+            with self.assertRaisesRegex(KernelError, "Im Exportordner ist zu wenig Platz"):
+                self.engine.run()
+        self.engine.network.download.assert_not_called()
+        self.assertIsNone(self.engine.workspace)
+        entry, = load_history(self.root / "state", [self.output])
+        self.assertEqual(entry.outcome, "failed")
 
     def test_cancel_keeps_build_for_diagnosis(self):
         original_configure = self.engine.configure
@@ -314,6 +339,8 @@ class BuildIntegrationTests(GermanTestCase):
         self.assertFalse(self.engine.workspace.exists())
         self.assertFalse(temporary_files[0].exists())
         self.assertTrue(self.engine.log_path.is_file())
+        entry, = load_history(self.root / "state", [self.output])
+        self.assertEqual((entry.outcome, entry.log_path), ("cancelled", self.engine.log_path))
 
     def test_cancel_during_export_removes_incomplete_package_directory(self):
         def cancel_export(path, cancel=None):
@@ -331,13 +358,14 @@ class BuildIntegrationTests(GermanTestCase):
     def test_install_checks_manifest_and_blocks_secure_boot(self):
         result = self.engine.run()
         runner = Mock(spec=CommandRunner)
+        runner.run.return_value = (0, "")
         with patch("pimpmykernel.build.secure_boot_state", return_value="on"):
             with self.assertRaisesRegex(KernelError, "Secure Boot"):
                 install_packages(result, runner)
         runner.run.assert_not_called()
         with patch("pimpmykernel.build.secure_boot_state", return_value="off"):
             saved_packages = {path: sha256(path) for path in result.packages}
-            install_packages(result, runner)
+            self.assertEqual(install_packages(result, runner), "")
             runner.run.assert_called_once()
             self.assertEqual({path: sha256(path) for path in result.packages}, saved_packages)
             self.assertTrue((result.directory / "manifest.json").exists())
@@ -346,6 +374,20 @@ class BuildIntegrationTests(GermanTestCase):
             with self.assertRaisesRegex(KernelError, "verändert"):
                 install_packages(result, runner)
         runner.run.assert_not_called()
+
+    def test_failed_debug_symbols_are_a_warning_but_other_install_errors_fail(self):
+        result = self.engine.run()
+        runner = CommandRunner(threading.Event(), lambda _: None)
+
+        def helper_exiting_with(code):
+            return patch("pimpmykernel.build.privileged_command",
+                         return_value=[sys.executable, "-c", f"raise SystemExit({code})"])
+
+        with patch("pimpmykernel.build.secure_boot_state", return_value="off"):
+            with helper_exiting_with(DEBUG_SYMBOLS_FAILED):
+                self.assertIn("Kernel ist vollständig eingerichtet", install_packages(result, runner))
+            with helper_exiting_with(100), self.assertRaisesRegex(KernelError, "Fehler 100"):
+                install_packages(result, runner)
 
     def test_cleanup_disabled_keeps_sources_but_exports_packages(self):
         self.engine.options = BuildOptions(release(), self.config, self.output, 1, 1, cleanup=False)
