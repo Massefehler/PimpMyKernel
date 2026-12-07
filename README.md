@@ -18,7 +18,7 @@ Download the application package from
 and run this command in the download directory:
 
 ```bash
-sudo apt install ./pimpmykernel_0.2.4_all.deb
+sudo apt install ./pimpmykernel_0.2.5_all.deb
 ```
 
 Open **PimpMyKernel** from the application menu or run `pimpmykernel`.
@@ -33,7 +33,7 @@ To build the application package from source:
 
 ```bash
 ./build-deb.sh
-sudo apt install ./dist/pimpmykernel_0.2.4_all.deb
+sudo apt install ./dist/pimpmykernel_0.2.5_all.deb
 ```
 
 The packaging script uses Python and `dpkg-deb`, requires no root privileges
@@ -149,22 +149,20 @@ add other locations. Build history is stored locally in
 `${XDG_STATE_HOME:-~/.local/state}/pimpmykernel/history/`.
 
 The glass appearance is active by default: the window and its cards are
-translucent and show what actually lies behind them. **System check → Appearance**
-switches the glass effect on or off immediately and sets the window
-transparency from 0 to 90 %. The result depends on the desktop session:
+translucent and show what actually lies behind them, whether the desktop or
+another window. **System check → Appearance** switches the glass effect on or
+off immediately and sets the window transparency from 0 to 90 %. The result
+depends on the desktop session:
 
-- **X11 with a compositor on GNOME, Budgie, Cinnamon or MATE:** the desktop
-  shows through the window and its cards. The app reads the wallpaper from the
-  desktop settings and adds it, blurred, to the window background. The cards
-  are tinted glass over whatever really lies behind the window, including
-  another window. Other windows are not blurred, because these desktops offer
-  no blur interface to applications.
 - **KDE Plasma on X11:** KWin blurs everything behind the window. This needs
   `xprop` from the suggested `x11-utils` package.
-- **Wayland and other desktops:** the window is translucent, without
-  wallpaper blur.
-- **Without a compositor:** the window stays opaque and shows the blurred
-  wallpaper.
+- **Other desktops with a compositor, such as GNOME, Budgie, Cinnamon or MATE
+  on X11, and all Wayland sessions:** the desktop and other windows show
+  through, tinted but not blurred. Only KWin on X11 blurs for the app. The app
+  never paints a copy of the wallpaper, because it cannot know whether another
+  window lies between it and the desktop.
+- **Without a compositor:** the window stays opaque; a built-in color backdrop
+  lies behind the glass cards.
 
 When switched off, the app uses the classic opaque appearance.
 
@@ -236,7 +234,9 @@ available after uninstallation.
 ## Build options and requirements
 
 - **Omit debug symbols and BTF** is enabled by default to reduce build time,
-  storage use and package size. Disable it for BTF-based eBPF/tracing.
+  storage use and package size. Disable it for BTF-based eBPF/tracing. The
+  app sets the kernel's debug information choice to `DEBUG_INFO_NONE` and
+  stops before compiling if `CONFIG_DEBUG_INFO` still remains enabled.
 - **Clear missing certificate paths** is
   enabled by default. Missing entries such as `debian/canonical-certs.pem` and
   `debian/canonical-revoked-certs.pem` in `CONFIG_SYSTEM_TRUSTED_KEYS` and
@@ -250,9 +250,14 @@ available after uninstallation.
 - The **`-pmk`** suffix distinguishes the custom kernel from the existing one.
 - **System check** offers installation of build dependencies through APT.
   They are needed only when building a kernel.
-- Plan for at least **30 GiB** of free space, or **60 GiB or more** with debug
-  symbols. The amount depends on the inherited configuration. The preflight
-  check blocks builds below 10 GiB, or below 25 GiB with debug symbols.
+- Plan for about **10 GiB** of free space, or about **30 GiB** with debug
+  symbols. Measured: Linux 7.3.8 with a full Ubuntu configuration (about 6,300
+  modules) peaked at 6.6 GiB without debug symbols and finished in 21 minutes
+  with 16 threads. The value with debug symbols is estimated from partial
+  measurements: object files grow about ninefold, and modules, `vmlinux` and
+  the `-dbg` package add more. A trimmed configuration needs much less. The
+  preflight check blocks builds below 10 GiB, or below 30 GiB with debug
+  symbols.
 - Custom kernels are not automatically signed for **Secure Boot**. When
   Secure Boot is detected as enabled, integrated installation is disabled;
   exporting packages for a separate signing workflow remains possible. If
@@ -313,7 +318,7 @@ checkout. This is unnecessary when installing the `.deb` package.
 ./start.sh --list-releases
 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 ./build-deb.sh
-dpkg-deb --info dist/pimpmykernel_0.2.4_all.deb
+dpkg-deb --info dist/pimpmykernel_0.2.5_all.deb
 ```
 
 Tests cover the complete workflow with a local test kernel and small real
@@ -337,11 +342,14 @@ Build and installation tests also verify that the untranslated build
 environment reaches the recipes of a Makefile that drops `LC_ALL` like the
 kernel does, including the build ID parsing of `builddeb`. APT must set up the
 kernel before the debug symbols, and a failure limited to the debug symbols
-must not block the kernel. Further tests cover the build history with imported
-exports, the space check for each location, the saved LTS series and the glass
-appearance in every mode: the chosen transparency equals the share that shows
-through, and glass panels never show more of the wallpaper than the window
-background.
+must not block the kernel. The build fixture emulates the kernel's debug
+information choice: a configuration with DWARF5 must lose its debug
+information when the option is selected and keep it otherwise. Further tests
+cover the build history with imported exports, the space check for each
+location, the saved LTS series and the glass appearance in every mode: the
+chosen transparency equals the share that shows through, and the window never
+contains a copy of the desktop wallpaper, so another window behind it shows
+through unchanged.
 
 Packaging tests build and extract the real application `.deb` and run its
 installation and removal scripts in a temporary directory. They reproduce an

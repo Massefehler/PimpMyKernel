@@ -13,7 +13,7 @@ from typing import Callable
 
 from PyQt6.QtCore import (QDate, QDateTime, QLocale, QObject, QSettings, QSize, Qt,
                           QThread, QThreadPool, QTimer, QUrl, pyqtSignal)
-from PyQt6.QtGui import QCloseEvent, QDesktopServices, QIcon, QMoveEvent, QTextCursor
+from PyQt6.QtGui import QCloseEvent, QDesktopServices, QIcon, QTextCursor
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox,
                             QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
                             QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
@@ -824,7 +824,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(14)
         appearance, appearance_layout = card()
         appearance_layout.addWidget(label(tr("Darstellung"), "heading"))
-        self.glass_box = QCheckBox(tr("Glaseffekt mit Weichzeichnung"))
+        self.glass_box = QCheckBox(tr("Glaseffekt"))
         self.glass_box.setChecked(self.glass.enabled)
         self.glass_box.toggled.connect(self.set_glass_enabled)
         appearance_layout.addWidget(self.glass_box)
@@ -897,9 +897,10 @@ class MainWindow(QMainWindow):
         layout.insertWidget(0, dep_card)
         note, note_layout = card("notice")
         note_layout.addWidget(label(tr("Vor dem ersten Build"), "heading"))
-        note_layout.addWidget(label(tr("Je nach Konfiguration braucht ein Kernel-Build viel Zeit und mehrere "
-                                   "zehn GiB freien Speicher. Plane mindestens 30 GiB ein; mit Debugsymbolen "
-                                   "eher 60 GiB oder mehr. Dein Rechner sollte währenddessen am Strom hängen. "
+        note_layout.addWidget(label(tr("Mit der Konfiguration eines Ubuntu- oder Debian-Kernels dauert ein Build "
+                                   "auf einem Rechner mit 16 Threads etwa 20 Minuten, auf schwächeren Geräten "
+                                   "deutlich länger. Plane rund 10 GiB freien Speicher ein, mit Debugsymbolen "
+                                   "rund 30 GiB. Dein Rechner sollte währenddessen am Strom hängen. "
                                    "Ein älterer Kernel bleibt für den Start über das Bootmenü verfügbar."), "muted", True))
         layout.addWidget(note)
         layout.addStretch()
@@ -1009,18 +1010,11 @@ class MainWindow(QMainWindow):
         self.transparency_value.setText(tr("{value} %", value=glass.transparency))
         if not glass.enabled:
             text = tr("Klassische, deckende Darstellung ohne Transparenz.")
-        elif glass.loading:
-            text = tr("Hintergrundbild wird geladen …")
         elif glass.source == "kwin":
             text = tr("KDE zeichnet den Desktop hinter dem Fenster weich.")
-        elif glass.source == "wallpaper" and glass.translucent:
-            text = tr("Der Desktop scheint durch Fenster und Glasflächen. Dein Hintergrundbild sorgt im "
-                      "Fensterhintergrund für die Weichzeichnung.")
-        elif glass.source == "wallpaper":
-            text = tr("Ohne Compositor ist das Fenster nicht durchsichtig. Dein Hintergrundbild wird "
-                      "weichgezeichnet dargestellt.")
         elif glass.source == "tint":
-            text = tr("Der Desktop scheint durch. Für die Weichzeichnung wurde kein Hintergrundbild gefunden.")
+            text = tr("Desktop und andere Fenster scheinen getönt durch. Weichzeichnen kann die App sie "
+                      "hier nicht.")
         else:
             text = tr("Echte Transparenz ist hier nicht möglich. Hinter dem Glas liegt ein eigenes Farbmotiv.")
         self.appearance_notice.setText(text)
@@ -2016,10 +2010,6 @@ class MainWindow(QMainWindow):
         controls.rejected.connect(dialog.reject)
         layout.addWidget(controls)
         dialog.exec()
-
-    def moveEvent(self, event: QMoveEvent):
-        super().moveEvent(event)
-        self.glass.window_moved()
 
     def closeEvent(self, event: QCloseEvent):
         if self.worker is not None:

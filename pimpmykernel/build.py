@@ -43,6 +43,8 @@ SIGNER_EMAILS = {
     "AC2B29BD34A6AFDDB3F68F35E7BFC8EC95861109": "ben@decadent.org.uk",
 }
 MARKER = ".pimpmykernel-job.json"
+# Choice entries of "Debug information" that select CONFIG_DEBUG_INFO (Linux 5.18 and later).
+DEBUG_INFO_VARIANTS = ("DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT", "DEBUG_INFO_DWARF4", "DEBUG_INFO_DWARF5")
 
 
 def sha256(path: Path, cancel: threading.Event | None = None) -> str:
@@ -331,8 +333,12 @@ class BuildEngine:
         self.runner.run([str(config), "--set-str", "LOCALVERSION", "", "--disable", "LOCALVERSION_AUTO"], tree)
         self.config_changes.append(tr("Lokaler Kernel-Suffix: -pmk (eigener Paketname)"))
         if self.options.skip_debug:
-            self.runner.run([str(config), "--disable", "DEBUG_INFO", "--disable", "DEBUG_INFO_BTF",
-                             "--disable", "DEBUG_INFO_BTF_MODULES", "--enable", "DEBUG_INFO_NONE"], tree)
+            # Since Linux 5.18 the DWARF variants form a choice with DEBUG_INFO_NONE and select
+            # DEBUG_INFO themselves; a variant left enabled would win over DEBUG_INFO_NONE.
+            command = [str(config)]
+            for symbol in ("DEBUG_INFO", *DEBUG_INFO_VARIANTS, "DEBUG_INFO_BTF", "DEBUG_INFO_BTF_MODULES"):
+                command += ["--disable", symbol]
+            self.runner.run(command + ["--enable", "DEBUG_INFO_NONE"], tree)
             self.config_changes.append(tr("Debugsymbole/BTF weggelassen"))
         if self.options.repair_certificates:
             content = (tree / ".config").read_text()
@@ -351,6 +357,10 @@ class BuildEngine:
                     self.config_changes.append(
                         tr('CONFIG_{symbol}: "{value}" → "{replacement}" (fehlender Zertifikatpfad)', symbol=symbol, value=value, replacement=replacement))
         self.runner.run(["make", "olddefconfig"], tree)
+        if self.options.skip_debug and re.search(r"^CONFIG_DEBUG_INFO=y$", (tree / ".config").read_text(),
+                                                 re.MULTILINE):
+            raise KernelError(tr("Die Debugsymbole lassen sich in dieser Konfiguration nicht abschalten. "
+                                 "Wähle „Debugsymbole und BTF weglassen“ ab, um mit Debugsymbolen zu bauen."))
         for change in self.config_changes:
             self.log(tr("Konfiguration: ") + change)
 

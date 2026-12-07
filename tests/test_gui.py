@@ -364,7 +364,7 @@ class GuiTests(GermanTestCase):
                 if self.window.space_request is None:
                     break
                 QTest.qWait(10)
-            self.assertIn("25 GiB", self.window.space_minimum.text())
+            self.assertIn("30 GiB", self.window.space_minimum.text())
             self.assertIn("Arbeitsbereich ist zu wenig Platz", self.window.space_notice.text())
             self.assertTrue(self.window.config_combo.isVisible())
             self.assertTrue(self.window.output_edit.isVisible())

@@ -34,14 +34,41 @@ lines=path.read_text().splitlines()
 args=iter(sys.argv[1:])
 for action in args:
     symbol=next(args)
-    lines=[line for line in lines if not line.startswith('CONFIG_'+symbol+'=') and line != '# CONFIG_'+symbol+' is not set']
     if action=='--set-str':
-        lines.append('CONFIG_'+symbol+'="'+next(args)+'"')
+        new='CONFIG_'+symbol+'="'+next(args)+'"'
     elif action=='--disable':
-        lines.append('# CONFIG_'+symbol+' is not set')
-    elif action=='--enable':
-        lines.append('CONFIG_'+symbol+'=y')
+        new='# CONFIG_'+symbol+' is not set'
+    else:
+        new='CONFIG_'+symbol+'=y'
+    # Like the kernel's scripts/config: change an existing line in place, append new symbols.
+    found=[i for i,line in enumerate(lines) if line.startswith('CONFIG_'+symbol+'=') or line=='# CONFIG_'+symbol+' is not set']
+    if found:
+        lines[found[0]]=new
+        for i in reversed(found[1:]):
+            del lines[i]
+    else:
+        lines.append(new)
 path.write_text('\\n'.join(lines)+'\\n')
+'''
+
+# Like Kconfig since Linux 5.18: the last enabled entry of the "Debug information" choice
+# wins, DEBUG_INFO_NONE is the default, and only the DWARF entries select DEBUG_INFO.
+KCONFIG_SCRIPT = '''import pathlib
+choice=['DEBUG_INFO_NONE','DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT','DEBUG_INFO_DWARF4','DEBUG_INFO_DWARF5']
+managed=choice+['DEBUG_INFO']
+path=pathlib.Path('.config')
+lines=path.read_text().splitlines()
+chosen='DEBUG_INFO_NONE'
+for line in lines:
+    for symbol in choice:
+        if line=='CONFIG_'+symbol+'=y':
+            chosen=symbol
+lines=[line for line in lines if not any(line.startswith('CONFIG_'+s+'=') or line=='# CONFIG_'+s+' is not set' for s in managed)]
+for symbol in managed:
+    enabled=symbol==chosen or (symbol=='DEBUG_INFO' and chosen!='DEBUG_INFO_NONE')
+    lines.append('CONFIG_'+symbol+'=y' if enabled else '# CONFIG_'+symbol+' is not set')
+path.write_text('\\n'.join(lines)+'\\n')
+print('fixture config dependency resolution complete')
 '''
 
 PACKAGE_SCRIPT = '''import pathlib, subprocess
@@ -63,7 +90,7 @@ all:
 oldconfig:
 \t@python3 -c 'input("New option [default] ")'
 olddefconfig:
-\t@printf 'fixture config dependency resolution complete\\n'
+\t@python3 fixture_kconfig.py
 bindeb-pkg:
 \t@python3 fixture_packages.py
 '''
@@ -91,6 +118,7 @@ class BuildIntegrationTests(GermanTestCase):
         (tree / "scripts/config").write_text(CONFIG_SCRIPT)
         (tree / "scripts/config").chmod(0o755)
         (tree / "fixture_packages.py").write_text(PACKAGE_SCRIPT)
+        (tree / "fixture_kconfig.py").write_text(KCONFIG_SCRIPT)
         cls.tar_path = cls.fixture / "linux-7.2.9.tar"
         with tarfile.open(cls.tar_path, "w") as archive:
             archive.add(tree, arcname=tree.name)
@@ -109,7 +137,7 @@ class BuildIntegrationTests(GermanTestCase):
         self.root = Path(self.tmp.name)
         self.config = self.root / "config"
         self.config.write_text(
-            'CONFIG_TEST=y\nCONFIG_DEBUG_INFO=y\n'
+            'CONFIG_TEST=y\nCONFIG_DEBUG_INFO=y\n# CONFIG_DEBUG_INFO_NONE is not set\nCONFIG_DEBUG_INFO_DWARF5=y\n'
             'CONFIG_SYSTEM_TRUSTED_KEYS="debian/canonical-certs.pem"\n'
             'CONFIG_SYSTEM_REVOCATION_KEYS="debian/canonical-revoked-certs.pem"\n'
             'CONFIG_MODULE_SIG=y\nCONFIG_MODULE_SIG_ALL=y\n'
@@ -169,6 +197,10 @@ class BuildIntegrationTests(GermanTestCase):
         self.assertIn('CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"', config)
         self.assertIn('CONFIG_MODULE_SIG=y', config)
         self.assertIn('CONFIG_MODULE_SIG_ALL=y', config)
+        # Distribution configs enable DWARF5; omitting debug symbols must switch the whole choice.
+        self.assertIn('CONFIG_DEBUG_INFO_NONE=y', config)
+        self.assertNotIn('CONFIG_DEBUG_INFO=y', config)
+        self.assertNotIn('CONFIG_DEBUG_INFO_DWARF5=y', config)
         self.assertTrue(any('"debian/canonical-certs.pem" → ""' in line for line in self.logs))
         self.assertTrue(any('"debian/canonical-revoked-certs.pem" → ""' in line for line in self.logs))
         self.assertIn("CONFIG_SYSTEM_TRUSTED_KEYS", (result.directory / "config-changes.diff").read_text())
@@ -183,6 +215,28 @@ class BuildIntegrationTests(GermanTestCase):
                          ("exported", result.directory, result.log_path))
         legacy, = load_history(self.root / "empty-state", [self.output])
         self.assertEqual((legacy.directory, legacy.log_path), (result.directory, result.directory / "build.log"))
+
+    def test_debug_symbols_stay_when_they_are_not_omitted(self):
+        self.engine.options = replace(self.options, skip_debug=False)
+        config = (self.engine.run().directory / "kernel.config").read_text()
+        self.assertIn('CONFIG_DEBUG_INFO_DWARF5=y', config)
+        self.assertIn('CONFIG_DEBUG_INFO=y', config)
+
+    def test_build_stops_before_compiling_if_debug_info_stays_enabled(self):
+        # The space check assumed a build without debug symbols.
+        previous = self.engine.runner.run
+
+        def debug_info_selected_elsewhere(args, *a, **kw):
+            result = previous(args, *a, **kw)
+            if args == ["make", "olddefconfig"]:
+                config = Path(a[0]) / ".config"
+                config.write_text(config.read_text() + "CONFIG_DEBUG_INFO=y\n")
+            return result
+
+        self.engine.runner.run = debug_info_selected_elsewhere
+        with self.assertRaisesRegex(KernelError, "Debugsymbole lassen sich in dieser Konfiguration nicht abschalten"):
+            self.engine.run()
+        self.assertFalse(any("make -j1" in line for line in self.logs))
 
     def test_present_certificate_file_is_preserved(self):
         self.config.write_text(self.config.read_text().replace("debian/canonical-certs.pem", "certs/custom.pem"))

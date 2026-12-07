@@ -17,7 +17,7 @@ Das fertige App-Paket gibt es unter
 Die `.deb` herunterladen und im Downloadordner installieren:
 
 ```bash
-sudo apt install ./pimpmykernel_0.2.4_all.deb
+sudo apt install ./pimpmykernel_0.2.5_all.deb
 ```
 
 Danach **PimpMyKernel** im Anwendungsmenü öffnen oder `pimpmykernel` ausführen.
@@ -32,7 +32,7 @@ Für jede neue Version das App-Paket wieder erstellen:
 
 ```bash
 ./build-deb.sh
-sudo apt install ./dist/pimpmykernel_0.2.4_all.deb
+sudo apt install ./dist/pimpmykernel_0.2.5_all.deb
 ```
 
 Das Skript verwendet nur Python und `dpkg-deb`, benötigt keine Root-Rechte und
@@ -157,24 +157,21 @@ weitere Ablagen hinzufügen. Verlaufsdaten werden lokal unter
 `${XDG_STATE_HOME:-~/.local/state}/pimpmykernel/history/` gespeichert.
 
 Die Glasoptik ist standardmäßig aktiv: Das Fenster und seine Karten sind
-durchscheinend und zeigen, was tatsächlich dahinter liegt. Unter
-**Systemcheck → Darstellung** lässt sich der Glaseffekt sofort ein- oder
-ausschalten und die Transparenz des Fensters von 0 bis 90 % einstellen. Das
-Ergebnis hängt von der Desktop-Sitzung ab:
+durchscheinend und zeigen, was tatsächlich dahinter liegt, ob Desktop oder
+ein anderes Fenster. Unter **Systemcheck → Darstellung** lässt sich der
+Glaseffekt sofort ein- oder ausschalten und die Transparenz des Fensters von
+0 bis 90 % einstellen. Das Ergebnis hängt von der Desktop-Sitzung ab:
 
-- **X11 mit Compositor unter GNOME, Budgie, Cinnamon oder MATE:** Der Desktop
-  scheint durch das Fenster und seine Karten. Die App liest das Hintergrundbild
-  aus den Desktop-Einstellungen und legt es weichgezeichnet in den
-  Fensterhintergrund. Die Karten sind getöntes Glas über dem, was wirklich
-  hinter dem Fenster liegt, auch über einem anderen Fenster. Andere Fenster
-  werden nicht weichgezeichnet, weil diese Desktops Anwendungen keine
-  Blur-Schnittstelle anbieten.
 - **KDE Plasma unter X11:** KWin zeichnet alles hinter dem Fenster weich. Dafür
   wird `xprop` aus dem vorgeschlagenen Paket `x11-utils` benötigt.
-- **Wayland und andere Desktops:** Das Fenster ist durchscheinend, ohne
-  weichgezeichnetes Hintergrundbild.
-- **Ohne Compositor:** Das Fenster bleibt deckend und zeigt das
-  weichgezeichnete Hintergrundbild.
+- **Andere Desktops mit Compositor, etwa GNOME, Budgie, Cinnamon oder MATE
+  unter X11, sowie alle Wayland-Sitzungen:** Desktop und andere Fenster
+  scheinen getönt, aber nicht weichgezeichnet durch. Weichzeichnung für die
+  App bietet nur KWin unter X11. Eine Kopie des Hintergrundbilds malt die App
+  nie, denn sie kann nicht wissen, ob gerade ein anderes Fenster zwischen ihr
+  und dem Desktop liegt.
+- **Ohne Compositor:** Das Fenster bleibt deckend; hinter den Glaskarten liegt
+  ein eigenes Farbmotiv.
 
 Ausgeschaltet nutzt die App die klassische, deckende Darstellung.
 
@@ -252,6 +249,9 @@ Build-Protokolle bleiben auch nach der Deinstallation erhalten.
 
 - **Debugsymbole und BTF weglassen** ist vorausgewählt und spart erheblich Zeit,
   Speicher und Paketgröße. Für BTF-basiertes eBPF/Tracing diese Option abwählen.
+  Die App stellt dafür die Kconfig-Auswahl der Debug-Information auf
+  `DEBUG_INFO_NONE` und bricht vor dem Kompilieren ab, falls
+  `CONFIG_DEBUG_INFO` trotzdem aktiv bleibt.
 - **Fehlende Zertifikatpfade bereinigen** ist
   vorausgewählt. Bei der ersten Übernahme einer Ubuntu-Konfiguration werden
   fehlende Einträge wie `debian/canonical-certs.pem` und
@@ -266,9 +266,14 @@ Build-Protokolle bleiben auch nach der Deinstallation erhalten.
 - Der Suffix **`-pmk`** trennt den eigenen Kernel vom vorhandenen Kernel.
 - Der Systemcheck bietet die Installation aller Build-Werkzeuge über APT an.
   Die Anwendung benötigt sie erst für einen Kernel-Build.
-- Mindestens **30 GiB** freien Platz einplanen, mit Debugsymbolen eher **60 GiB
-  oder mehr**. Der Umfang hängt von der übernommenen Konfiguration ab.
-  Die Vorprüfung blockiert unter 10 GiB bzw. 25 GiB mit Debugsymbolen.
+- Rund **10 GiB** freien Platz einplanen, mit Debugsymbolen rund **30 GiB**.
+  Gemessen: Linux 7.3.8 mit vollständiger Ubuntu-Konfiguration (rund 6.300
+  Module) belegte ohne Debugsymbole höchstens 6,6 GiB und war mit 16 Threads
+  nach 21 Minuten fertig. Der Wert mit Debugsymbolen ist aus Teilmessungen
+  geschätzt: Objektdateien werden rund neunmal so groß, dazu kommen Module,
+  `vmlinux` und das `-dbg`-Paket. Eine abgespeckte Konfiguration braucht
+  deutlich weniger. Die Vorprüfung blockiert unter 10 GiB bzw. 30 GiB mit
+  Debugsymbolen.
 - Selbst gebaute Kernel sind nicht automatisch für **Secure Boot** signiert.
   Bei erkannt aktivem Secure Boot bleibt die integrierte Installation gesperrt;
   Export und ein eigener Signierungsablauf sind möglich. Ist der Status nicht
@@ -330,7 +335,7 @@ Anwendungsmenü-Eintrag an. Bei Installation des `.deb` ist das nicht nötig.
 ./start.sh --list-releases
 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 ./build-deb.sh
-dpkg-deb --info dist/pimpmykernel_0.2.4_all.deb
+dpkg-deb --info dist/pimpmykernel_0.2.5_all.deb
 ```
 
 Die Tests prüfen den vollständigen Ablauf mit einem lokalen Test-Kernel und
@@ -357,11 +362,15 @@ Die Build- und Installationstests prüfen außerdem, dass die unübersetzte
 Build-Umgebung auch die Rezepte eines Makefiles erreicht, das wie der Kernel
 `LC_ALL` verwirft, einschließlich der Build-ID-Auswertung von `builddeb`. APT
 muss den Kernel vor den Debugsymbolen einrichten; ein Fehler nur bei den
-Debugsymbolen darf den Kernel nicht blockieren. Weitere Tests decken den
-Build-Verlauf mit eingelesenen Exporten, die Speicherprüfung je Ablage, die
-gespeicherte LTS-Reihe und die Glasoptik in allen Darstellungsarten ab: Die
-eingestellte Transparenz entspricht dem durchscheinenden Anteil, und
-Glasflächen zeigen nie mehr vom Hintergrundbild als der Fensterhintergrund.
+Debugsymbolen darf den Kernel nicht blockieren. Die Build-Testumgebung bildet
+die Kconfig-Auswahl der Debug-Information nach: Eine Konfiguration mit DWARF5
+muss bei gewählter Option ohne Debug-Information gebaut werden und behält sie
+sonst. Weitere Tests decken den Build-Verlauf mit eingelesenen Exporten, die
+Speicherprüfung je Ablage, die gespeicherte LTS-Reihe und die Glasoptik in
+allen Darstellungsarten ab: Die eingestellte Transparenz entspricht dem
+durchscheinenden Anteil, und das Fenster enthält nie eine Kopie des
+Hintergrundbilds, sodass ein anderes Fenster dahinter unverändert
+durchscheint.
 
 Die Paketierungstests bauen und entpacken das echte App-`.deb` und führen dessen
 Installations- und Entfernungsskripte in einem temporären Verzeichnis aus. Sie

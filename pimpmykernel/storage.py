@@ -10,7 +10,10 @@ EXPORT_OVERHEAD = 16 * 1024**2
 
 
 def workspace_minimum(skip_debug: bool) -> int:
-    return (10 if skip_debug else 25) * GIB
+    # Measured peak with a full Ubuntu configuration (Linux 7.3.8): 6.6 GiB without debug
+    # symbols. With them, objects, modules, vmlinux and the -dbg package grow to an estimated
+    # 25-30 GiB.
+    return (10 if skip_debug else 30) * GIB
 
 
 def available_space(path: Path) -> tuple[int, int]:
