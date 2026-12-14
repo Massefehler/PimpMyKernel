@@ -18,7 +18,7 @@ Download the application package from
 and run this command in the download directory:
 
 ```bash
-sudo apt install ./pimpmykernel_0.2.5_all.deb
+sudo apt install ./pimpmykernel_0.2.6_all.deb
 ```
 
 Open **PimpMyKernel** from the application menu or run `pimpmykernel`.
@@ -33,7 +33,7 @@ To build the application package from source:
 
 ```bash
 ./build-deb.sh
-sudo apt install ./dist/pimpmykernel_0.2.5_all.deb
+sudo apt install ./dist/pimpmykernel_0.2.6_all.deb
 ```
 
 The packaging script uses Python and `dpkg-deb`, requires no root privileges
@@ -318,7 +318,7 @@ checkout. This is unnecessary when installing the `.deb` package.
 ./start.sh --list-releases
 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 ./build-deb.sh
-dpkg-deb --info dist/pimpmykernel_0.2.5_all.deb
+dpkg-deb --info dist/pimpmykernel_0.2.6_all.deb
 ```
 
 Tests cover the complete workflow with a local test kernel and small real

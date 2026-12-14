@@ -332,6 +332,22 @@ class BuildIntegrationTests(GermanTestCase):
         self.assertFalse(any(line.startswith("$ make -j") for line in self.logs))
         self.assertTrue(self.engine.workspace.exists())
 
+    def test_wkd_failure_fetches_key_by_pinned_fingerprint(self):
+        original_run = self.engine.runner.run
+
+        def command(args, *a, **kw):
+            if "--locate-keys" in args:
+                raise KernelError("Provided object is too large")
+            if "--recv-keys" in args:
+                self.assertEqual(args[-4:], ["--keyserver", "hkps://keyserver.ubuntu.com",
+                                            "--recv-keys", self.fingerprint])
+                args = args[:-4] + ["--import", str(self.public_key)]
+            return original_run(args, *a, **kw)
+
+        self.engine.runner.run = command
+        result = self.engine.run()
+        self.assertEqual(result.signer, "PMK Test")
+
     def test_bad_signature_retains_workspace_and_never_runs_make(self):
         original_download = self.engine.network.download
 

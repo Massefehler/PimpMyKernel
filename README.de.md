@@ -17,7 +17,7 @@ Das fertige App-Paket gibt es unter
 Die `.deb` herunterladen und im Downloadordner installieren:
 
 ```bash
-sudo apt install ./pimpmykernel_0.2.5_all.deb
+sudo apt install ./pimpmykernel_0.2.6_all.deb
 ```
 
 Danach **PimpMyKernel** im Anwendungsmenü öffnen oder `pimpmykernel` ausführen.
@@ -32,7 +32,7 @@ Für jede neue Version das App-Paket wieder erstellen:
 
 ```bash
 ./build-deb.sh
-sudo apt install ./dist/pimpmykernel_0.2.5_all.deb
+sudo apt install ./dist/pimpmykernel_0.2.6_all.deb
 ```
 
 Das Skript verwendet nur Python und `dpkg-deb`, benötigt keine Root-Rechte und
@@ -335,7 +335,7 @@ Anwendungsmenü-Eintrag an. Bei Installation des `.deb` ist das nicht nötig.
 ./start.sh --list-releases
 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 ./build-deb.sh
-dpkg-deb --info dist/pimpmykernel_0.2.5_all.deb
+dpkg-deb --info dist/pimpmykernel_0.2.6_all.deb
 ```
 
 Die Tests prüfen den vollständigen Ablauf mit einem lokalen Test-Kernel und

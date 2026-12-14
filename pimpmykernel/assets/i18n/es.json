@@ -329,6 +329,7 @@
   "Offizielles Release von kernel.org": "Versión oficial de kernel.org",
   "Ohne Abschluss": "Incompleta",
   "OpenPGP-Prüfung fehlgeschlagen. Es wird kein Build gestartet.": "La verificación OpenPGP ha fallado. No se iniciará ninguna compilación.",
+  "Schlüsselabruf über WKD fehlgeschlagen. Versuche den Ubuntu-Schlüsselserver.": "No se pudo obtener la clave mediante WKD. Se intentará con el servidor de claves de Ubuntu.",
   "Optionale manuelle Kernel-Konfiguration. Nur verwenden, wenn du die Folgen der gewählten Optionen kennst.": "Configuración manual opcional del kernel. Úsala solo si comprendes los efectos de las opciones elegidas.",
   "Ordner auswählen": "Elegir carpeta",
   "Ordner wählen …": "Elegir carpeta …",

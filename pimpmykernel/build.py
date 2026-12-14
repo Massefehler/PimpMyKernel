@@ -282,8 +282,9 @@ class BuildEngine:
             raise KernelError(tr("Das heruntergeladene Archiv ist beschädigt.")) from exc
         keyring = self.workspace / "keyring"
         keyring.mkdir(mode=0o700)
-        verify = ["gpg", "--batch", "--no-auto-key-retrieve", "--homedir", str(keyring),
-                  "--status-fd", "1", "--verify", str(signature), str(tar_path)]
+        gpg = ["gpg", "--batch", "--homedir", str(keyring)]
+        verify = gpg + ["--no-auto-key-retrieve", "--status-fd", "1",
+                        "--verify", str(signature), str(tar_path)]
         _, status = self.runner.run(verify, check=False, timeout=120)
         missing = re.findall(r"\[GNUPG:\] NO_PUBKEY ([0-9A-F]+)", status)
         if not missing:
@@ -294,11 +295,15 @@ class BuildEngine:
                 raise KernelError(tr("Die Signatur stammt nicht von einem hinterlegten Kernel-Herausgeber."))
             fingerprint = matches[0]
             self.log(tr('Öffentlichen Schlüssel laden: {value} · {fingerprint}', value=SIGNERS[fingerprint], fingerprint=fingerprint))
-            # kernel.org recommends WKD; unlike some keyservers it retains the
-            # UID information required by stock GnuPG. Trust remains pinned to
-            # the primary fingerprint checked below, not merely to the email.
-            self.runner.run(["gpg", "--batch", "--homedir", str(keyring), "--auto-key-locate",
-                             "clear,wkd", "--locate-keys", SIGNER_EMAILS[fingerprint]], timeout=60)
+            try:
+                self.runner.run(gpg + ["--auto-key-locate", "clear,wkd", "--locate-keys",
+                                       SIGNER_EMAILS[fingerprint]], timeout=60)
+            except Cancelled:
+                raise
+            except KernelError:
+                self.log(tr("Schlüsselabruf über WKD fehlgeschlagen. Versuche den Ubuntu-Schlüsselserver."))
+                self.runner.run(gpg + ["--keyserver", "hkps://keyserver.ubuntu.com",
+                                       "--recv-keys", fingerprint], timeout=30)
         code, status = self.runner.run(verify, check=False, timeout=120)
         valid = re.findall(r"\[GNUPG:\] VALIDSIG (.+)", status)
         signer = None
